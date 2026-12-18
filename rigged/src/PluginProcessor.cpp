@@ -59,6 +59,9 @@ RiggedProcessor::RiggedProcessor()
 void RiggedProcessor::prepareToPlay(double sr, int block)
 {
     engine.prepare(sr, block);
+    hostBypassDelay.prepare(engine.getLatencySamples());
+    setLatencySamples(engine.getLatencySamples());
+    snapEngine();
     lastRandomize = values[(size_t)rigged::Randomize]->load();
     pendingRoll.store(false);
 }
@@ -285,13 +288,56 @@ void RiggedProcessor::processBlock(juce::AudioBuffer<float> &buffer, juce::MidiB
     meter.store(engine.meter);
     reduction.store(engine.reductionDb);
     makeup.store(engine.makeupDb);
+    compGr.store(engine.compGrDb);
+    inPeakL.store(engine.inPeakL);
+    inPeakR.store(engine.inPeakR);
+    inRmsL.store(engine.inRmsL);
+    inRmsR.store(engine.inRmsR);
+    outPeakL.store(engine.outPeakL);
+    outPeakR.store(engine.outPeakR);
+    outRmsL.store(engine.outRmsL);
+    outRmsR.store(engine.outRmsR);
+    if (scopeLock.tryEnter())
+    {
+        const int pos = engine.scopePos;
+        constexpr int N = rigged::Engine::kScopeSize;
+        for (int i = 0; i < N; ++i)
+        {
+            const int idx = (pos + i) % N;
+            uiScopeDry[(size_t)i] = engine.scopeDry[(size_t)idx];
+            uiScopeOut[(size_t)i] = engine.scopeOut[(size_t)idx];
+        }
+        scopeLock.exit();
+    }
+}
+
+void RiggedProcessor::copyScope(std::array<float, rigged::Engine::kScopeSize> &dryOut,
+                                std::array<float, rigged::Engine::kScopeSize> &wetOut) const
+{
+    const juce::SpinLock::ScopedLockType sl(scopeLock);
+    dryOut = uiScopeDry;
+    wetOut = uiScopeOut;
 }
 
 void RiggedProcessor::processBlockBypassed(juce::AudioBuffer<float> &buffer, juce::MidiBuffer &midi)
 {
     midi.clear();
+    const int n = buffer.getNumSamples();
+    const int c = buffer.getNumChannels();
     for (int ch = getTotalNumInputChannels(); ch < getTotalNumOutputChannels(); ++ch)
-        buffer.clear(ch, 0, buffer.getNumSamples());
+        buffer.clear(ch, 0, n);
+    if (c <= 0 || n <= 0)
+        return;
+    float *l = buffer.getWritePointer(0);
+    float *r = c > 1 ? buffer.getWritePointer(1) : nullptr;
+    for (int i = 0; i < n; ++i)
+    {
+        float outL = 0.f, outR = 0.f;
+        hostBypassDelay.processSample(l[i], r ? r[i] : l[i], outL, outR);
+        l[i] = outL;
+        if (r)
+            r[i] = outR;
+    }
 }
 
 void RiggedProcessor::handleAsyncUpdate()

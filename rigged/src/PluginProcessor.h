@@ -44,7 +44,11 @@ class RiggedProcessor final : public juce::AudioProcessor, private juce::AsyncUp
 
 
     juce::AudioProcessorValueTreeState state;
-    std::atomic<float> meter{ 0 }, reduction{ 0 }, makeup{ 0 };
+    std::atomic<float> meter{ 0 }, reduction{ 0 }, makeup{ 0 }, compGr{ 0 };
+    std::atomic<float> inPeakL{ 0 }, inPeakR{ 0 }, inRmsL{ 0 }, inRmsR{ 0 };
+    std::atomic<float> outPeakL{ 0 }, outPeakR{ 0 }, outRmsL{ 0 }, outRmsR{ 0 };
+    void copyScope(std::array<float, rigged::Engine::kScopeSize> &dryOut,
+                   std::array<float, rigged::Engine::kScopeSize> &wetOut) const;
     std::atomic<int> rollCount{ 0 };
     // Dice animation nudge: incremented on each roll so the editor can spin.
     std::atomic<int> diceKick{ 0 };
@@ -55,6 +59,9 @@ class RiggedProcessor final : public juce::AudioProcessor, private juce::AsyncUp
     void pushSettings(const rigged::Settings &);
     void syncTransport();
     rigged::Engine engine;
+    rigged::StereoDelayLine hostBypassDelay;
+    mutable juce::SpinLock scopeLock;
+    std::array<float, rigged::Engine::kScopeSize> uiScopeDry{}, uiScopeOut{};
     std::array<std::atomic<float> *, rigged::Count> values{};
     std::vector<rigged::Settings> undoStack, redoStack;
     std::atomic<bool> pendingRoll{ false };
