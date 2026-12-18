@@ -101,14 +101,26 @@ int main()
         std::printf ("      ring: 800 %.3f 1200 %.3f 1000 %.4f\n", a800, a1200, a1000);
         check (a800 > 0.2 && a1200 > 0.2 && a1000 < 0.01, "ring mod makes sidebands and removes the input tone");
     }
-    // everything off (or mix 0) = exact dry
+    // everything off (or mix 0) = exact dry at constant reported PDC
     {
+        Engine e; e.prepare (SR, 1); const size_t lat = (size_t) e.totalLatency();
+        check (lat == 771, "constant PDC is 771 samples at 48 kHz");
         Params p; p.snapOn = false; p.vocOn = false; p.ringOn = false;
         auto x = harm (200, 0.5); auto y = run (p, x);
-        double d = 0; for (size_t i = 0; i < x.size(); ++i) d = std::max (d, (double) std::fabs (x[i] - y[i]));
-        check (d < 1e-6, "all sections off = dry (no latency)");
-        Params q; q.mix = 0.0f; auto y2 = run (q, x); d = 0; for (size_t i = 0; i < x.size(); ++i) d = std::max (d, (double) std::fabs (x[i] - y2[i]));
-        check (d < 1e-6, "mix 0 = dry");
+        double d = 0; for (size_t i = lat; i < x.size(); ++i) d = std::max (d, (double) std::fabs (x[i - lat] - y[i]));
+        check (d < 1e-6, "all sections off = exact dry (constant PDC)");
+        Params q; q.mix = 0.0f; auto y2 = run (q, x); d = 0; for (size_t i = lat; i < x.size(); ++i) d = std::max (d, (double) std::fabs (x[i - lat] - y2[i]));
+        check (d < 1e-6, "mix 0 = exact dry (constant PDC)");
+    }
+    // +6 dBFS float headroom (TP off) and <= -1 dBTP ceiling (TP on)
+    {
+        Params p; p.snapOn = false; p.vocOn = false; p.ringOn = false; p.tpLimit = false;
+        std::vector<float> x (48000); for (size_t i = 0; i < x.size(); ++i) x[i] = (float) (2.0 * std::sin (2 * kPi * 1000 * i / SR));
+        auto yOff = run (p, x); float pkOff = 0.0f; for (float v : yOff) pkOff = std::max (pkOff, std::fabs (v));
+        check (std::fabs (pkOff - 2.0f) < 1e-4f, "+6 dBFS float headroom passes cleanly with TP off");
+        p.tpLimit = true;
+        auto yOn = run (p, x); float pkOn = 0.0f; for (size_t i = 2400; i < yOn.size(); ++i) pkOn = std::max (pkOn, std::fabs (yOn[i]));
+        check (pkOn <= 0.8913f, "TP limiter holds +6 dBFS sine strictly <= -1.0 dBFS");
     }
     // block-size independence
     {

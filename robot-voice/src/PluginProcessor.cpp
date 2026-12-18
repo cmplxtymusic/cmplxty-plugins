@@ -19,7 +19,8 @@ const rv::PDef kParams[] = {
     { "ringMix", "Ring Mix",      'f', 0.0f, 1.0f, 0.001f, 1.0f, 0.5f, "%" },
     { "mix",     "Mix",           'f', 0.0f, 1.0f, 0.001f, 1.0f, 1.0f, "%" },
     { "gain",    "Output",        'f', -24.0f, 12.0f, 0.1f, 1.0f, 0.0f, "dB" },
-    { "bypass",  "Bypass",          'b', 0, 1, 1, 1, 0.0f, "" },
+    { "tpLimit", "TP Limit",      'b', 0, 1, 1, 1, 0.0f, "" },
+    { "bypass",  "Bypass",        'b', 0, 1, 1, 1, 0.0f, "" },
 };
 } // namespace
 
@@ -30,12 +31,11 @@ RobotVoiceProcessor::RobotVoiceProcessor()
       apvts (*this, &undoManager, "STATE", rv::makeLayout (kParams))
 {
     bypassParam = dynamic_cast<juce::AudioParameterBool*> (apvts.getParameter ("bypass"));
-    presets.keepIds.addIfNotAlreadyThere ("bypass");   // presets never bypass / un-bypass
-    presets.keepIds = { "key" };   // the song key is yours; presets change the sound, not the key
+    presets.keepIds = { "key", "bypass", "tpLimit" };   // presets change the sound, not the key, bypass, or TP ceiling
     auto g = [this] (const char* id) { return apvts.getRawParameterValue (id); };
     pSnap = g ("snapOn"); pKey = g ("key"); pScale = g ("scale"); pSpeed = g ("speed"); pVoc = g ("vocOn"); pCar = g ("carrier");
     pBands = g ("bands"); pOct = g ("octave"); pVocMix = g ("vocMix"); pRing = g ("ringOn"); pRingHz = g ("ringHz"); pRingMix = g ("ringMix");
-    pMix = g ("mix"); pGain = g ("gain");
+    pMix = g ("mix"); pGain = g ("gain"); pTpLimit = g ("tpLimit");
     held.reserve (128);
 }
 
@@ -52,15 +52,19 @@ rv::dsp::Params RobotVoiceProcessor::currentParams() const
     p.vocOn = pVoc->load() > 0.5f; p.carrier = (int) pCar->load(); p.bandsIdx = (int) pBands->load(); p.octave = (int) pOct->load() - 2;
     p.vocMix = pVocMix->load(); p.ringOn = pRing->load() > 0.5f; p.ringHz = pRingHz->load(); p.ringMix = pRingMix->load();
     p.mix = pMix->load(); p.gainDb = pGain->load();
+    p.tpLimit = pTpLimit->load() > 0.5f;
     return p;
 }
 
 void RobotVoiceProcessor::prepareToPlay (double sr, int maxBlock)
 {
-    curSr = sr > 0 ? sr : 48000.0; setLatencySamples (snapLatency());
-    bypass.prepare (sr, maxBlock, juce::jmax (1, getMainBusNumOutputChannels()), snapLatency());
+    curSr = sr > 1000.0 ? sr : 48000.0;
     engine.setParams (currentParams());
-    engine.prepare (sr > 0 ? sr : 48000.0, juce::jmax (1, getTotalNumOutputChannels()));
+    engine.prepare (curSr, juce::jmax (1, getTotalNumOutputChannels()));
+    const int lat = engine.totalLatency();
+    setLatencySamples (lat);
+    bypass.prepare (curSr, maxBlock, juce::jmax (1, getMainBusNumOutputChannels()), lat, 8.0);
+    bypass.snap (bypassParam->get());
     held.clear(); midiNote.store (-1); engine.setMidiNote (-1);
 }
 
@@ -80,11 +84,9 @@ void RobotVoiceProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::
     const int note = held.empty() ? -1 : held.back();
     midiNote.store (note); engine.setMidiNote (note);
     engine.setParams (currentParams());
-    syncLatency();
     const int nch = juce::jmin (2, buffer.getNumChannels());
     if (nch <= 0) return;
     engine.process (buffer.getArrayOfWritePointers(), n);
-    juce::ignoreUnused (nch);
     bypass.mix (buffer, bypassParam->get());
 }
 

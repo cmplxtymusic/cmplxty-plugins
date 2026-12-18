@@ -188,7 +188,8 @@ private:
     std::vector<std::unique_ptr<Combo>> combos;
     std::vector<std::unique_ptr<Tog>> togs;
     std::vector<std::unique_ptr<Section>> sections;
-    juce::TextButton undoBtn { "UNDO" }, redoBtn { "REDO" };
+    juce::TextButton undoBtn { "UNDO" }, redoBtn { "REDO" }, tpLimBtn { "TP LIMIT -1 dBTP" }, bypassBtn { "BYPASS" };
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> tpLimAtt, bypassAtt;
     juce::Rectangle<int> footerArea;
     rvui::PopupOverlay popup;
     rvui::UpdateBanner banner;

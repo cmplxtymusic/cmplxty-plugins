@@ -5,12 +5,14 @@
 #include "UpdateCheck.h"
 #include "RobotDSP.h"
 
-// CMPLXTY Robot Voice: hard pitch snap to a scale, a channel vocoder whose carrier follows the snapped pitch (or MIDI notes),
-// and a ring modulator - in real time. Snap adds 15 ms (reported to the host); zero latency when the snap is off.
+// CMPLXTY Robot Voice v1.1.0: hard/soft pitch snap to a scale (4-point Hermite shifter), channel vocoder with 4x
+// oversampled carrier (follows snapped pitch or MIDI), 4x oversampled ring modulator, 15 Hz DC blocker, 120 Hz LR4
+// side-only bass-mono, and switchable 8x polyphase-sinc lookahead true-peak ceiling (-1 dBTP).
+// Constant reported PDC across all modes = 771 samples @ 48 kHz.
 class RobotVoiceProcessor final : public juce::AudioProcessor
 {
 public:
-    static constexpr int kBaseW = 900, kBaseH = 560;
+    static constexpr int kBaseW = 960, kBaseH = 580;
     static constexpr const char* kShortName = "Robot Voice";
 
     RobotVoiceProcessor();
@@ -49,17 +51,16 @@ public:
     float bandLevel (int b) const noexcept { return engine.levels[(size_t) b].load (std::memory_order_relaxed); }
     int numBands() const noexcept { return rv::dsp::Engine::bandsFor ((int) pBands->load()); }
     int heldNote() const noexcept { return midiNote.load(); }
+    rv::dsp::MeterSnapshot consumeMeters() noexcept { return engine.consumeMeters(); }
     rv::dsp::Params currentParams() const;
-    // the snap pitch shifter's two-tap delay sits at 15 ms + 1 sample; reported so the DAW compensates (0 with Snap off)
+    int reportedLatency() const noexcept { return engine.totalLatency(); }
     double curSr = 48000.0;
-    int snapLatency() const { return pSnap->load() > 0.5f ? (int) std::lround (0.015 * curSr) + 1 : 0; }
-    void syncLatency() { const int L = snapLatency(); if (L != getLatencySamples()) setLatencySamples (L); bypass.setLatency (L); }
 
 private:
     rv::dsp::Engine engine;
     std::atomic<int> midiNote { -1 };
     std::vector<int> held;
-    std::atomic<float> *pSnap, *pKey, *pScale, *pSpeed, *pVoc, *pCar, *pBands, *pOct, *pVocMix, *pRing, *pRingHz, *pRingMix, *pMix, *pGain;
+    std::atomic<float> *pSnap, *pKey, *pScale, *pSpeed, *pVoc, *pCar, *pBands, *pOct, *pVocMix, *pRing, *pRingHz, *pRingMix, *pMix, *pGain, *pTpLimit;
     juce::AudioParameterBool* bypassParam = nullptr;
     cmx::SmoothBypass bypass;
 

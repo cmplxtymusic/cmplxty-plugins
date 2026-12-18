@@ -73,7 +73,7 @@ int procTests()
     {   // all off = dry
         RobotVoiceProcessor proc; proc.setRateAndBufferSizeDetails (sr, bs); proc.prepareToPlay (sr, bs);
         set (proc, "snapOn", 0); set (proc, "vocOn", 0); set (proc, "ringOn", 0);
-        auto y = runProc (proc, x, 2, nullptr); double d = 0; for (size_t i = 24000; i < y.size(); ++i) d = std::max (d, (double) std::fabs (y[i] - x[i]));
+        const size_t lat = (size_t) proc.getLatencySamples(); auto y = runProc (proc, x, 2, nullptr); double d = 0; for (size_t i = 24000; i < y.size(); ++i) d = std::max (d, (double) std::fabs (y[i] - x[i - lat]));
         check (d < 1e-6, "all sections off = exact dry signal (after the switch fades)");
     }
     {   // state
