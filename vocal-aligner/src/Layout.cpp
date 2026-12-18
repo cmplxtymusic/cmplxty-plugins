@@ -11,7 +11,7 @@ const PanelSpec& panelSpec()
         {
             { "ALIGN",  nullptr,   { 16, 366, 352, 162 },  { { 'k', "tight", "TIGHTNESS" }, { 'k', "maxShift", "MAX SHIFT" }, { 't', "autoAlign", "AUTO ALIGN" } }, 120 },
             { "PITCH",  "pitchOn", { 378, 366, 180, 162 }, { { 'k', "pitchAmt", "AMOUNT" } } },
-            { "OUTPUT", nullptr,   { 568, 366, 316, 162 }, { { 'k', "gain", "OUTPUT" }, { 'c', "monitor", "MONITOR" } }, 140 },
+            { "OUTPUT", nullptr,   { 568, 366, 316, 162 }, { { 'k', "gain", "OUTPUT" }, { 'c', "monitor", "MONITOR" }, { 't', "tpLimit", "TP LIMIT" } }, 148 },
         },
         "tight"
     };

@@ -108,17 +108,18 @@ int procTests()
     std::printf ("      envelope error raw %.3f  aligned %.3f\n", eRaw, eAl);
     check (eAl < eRaw * 0.6, "aligned take follows the guide");
     // playback: monitor = aligned replaces the input inside the captured range
+    const int lat = proc.getLatencySamples();
     std::vector<float> outL;
     run (true, &outL);
-    double diff = 0; for (int i = 0; i < n; ++i) diff = std::max (diff, (double) std::fabs (outL[(size_t) i] - aligned[(size_t) i]));
+    double diff = 0; for (int i = 0; i + lat < n; ++i) diff = std::max (diff, (double) std::fabs (outL[(size_t) (i + lat)] - aligned[(size_t) i]));
     check (diff < 0.01, "playback outputs the aligned take at the song position");
     proc.apvts.getParameter ("monitor")->setValueNotifyingHost (proc.apvts.getParameter ("monitor")->convertTo0to1 (1.0f));
     outL.clear(); run (true, &outL);
-    diff = 0; for (int i = 0; i < n; ++i) diff = std::max (diff, (double) std::fabs (outL[(size_t) i] - dub[(size_t) i]));
+    diff = 0; for (int i = 512; i + lat < n; ++i) diff = std::max (diff, (double) std::fabs (outL[(size_t) (i + lat)] - dub[(size_t) i]));
     check (diff < 1e-4, "monitor Original passes the dub through");
     proc.apvts.getParameter ("monitor")->setValueNotifyingHost (0.0f);
     ph.playing = false; outL.clear(); run (true, &outL);
-    diff = 0; for (int i = 0; i < n; ++i) diff = std::max (diff, (double) std::fabs (outL[(size_t) i] - dub[(size_t) i]));
+    diff = 0; for (int i = 512; i + lat < n; ++i) diff = std::max (diff, (double) std::fabs (outL[(size_t) (i + lat)] - dub[(size_t) i]));
     check (diff < 1e-4, "stopped transport passes the input through");
     ph.playing = true;
     // export
@@ -126,7 +127,7 @@ int procTests()
     {
         juce::AudioFormatManager fm; fm.registerBasicFormats();
         std::unique_ptr<juce::AudioFormatReader> r (fm.createReaderFor (wav));
-        check (r != nullptr && r->lengthInSamples == songStart + n && r->numChannels == 1, "exported WAV starts at the song start and has the take length");
+        check (r != nullptr && r->lengthInSamples == songStart + n && r->numChannels == 2, "exported WAV starts at the song start and preserves stereo");
     }
     wav.deleteFile();
     // state round trip keeps parameters and all three takes

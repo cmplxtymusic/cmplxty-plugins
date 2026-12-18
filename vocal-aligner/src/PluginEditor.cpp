@@ -616,13 +616,16 @@ void Panel::paint (juce::Graphics& g)
     g.setColour (juce::Colours::white.withAlpha (0.015f));
     for (int y = 0; y < getHeight(); y += 4) g.fillRect (0, y, getWidth(), 1);
     g.setColour (kPri);
-    g.setFont (uiFont (24.0f, true));
-    g.drawText (sp.title, 16, 7, 420, 32, juce::Justification::centredLeft);
-    g.setColour (kSec);
-    g.fillRect (16, 42, 150, 2);
-    g.setColour (kPri); g.fillRect (166, 42, 24, 2);
-    g.setColour (kDim); g.setFont (uiFont (10.5f, true));
-    g.drawText (sp.subtitle, 200, 36, 300, 12, juce::Justification::centredLeft);
+    g.setFont (uiFont (22.0f, true));
+    g.drawText (sp.title, 16, 8, 294, 28, juce::Justification::centredLeft);
+    // Version badge pill (1.1.0)
+    const juce::Rectangle<float> vBadge (316.0f, 12.0f, 44.0f, 20.0f);
+    g.setColour (kPanel); g.fillRoundedRectangle (vBadge, 4.0f);
+    g.setColour (kPri.withAlpha (0.35f)); g.drawRoundedRectangle (vBadge.reduced (0.5f), 4.0f, 1.0f);
+    g.setColour (kSec); g.setFont (uiFont (10.5f, true));
+    g.drawText (VA_VERSION_STRING, vBadge.toNearestInt(), juce::Justification::centred);
+    g.setColour (kDim); g.setFont (uiFont (9.5f, true));
+    g.drawText (sp.subtitle, 16, 38, 360, 14, juce::Justification::centredLeft);
 
     for (auto& s : sections)
     {
@@ -662,7 +665,7 @@ void Panel::resized()
         juce::Rectangle<int> col;
         if (nside > 0) col = nk > 0 ? body.removeFromRight (ss.columnW) : body;
         // side column: combos and toggles stacked, vertically centred
-        int need = 0; for (auto& c : ss.ctls) need += c.kind == 'c' ? 44 : c.kind == 't' ? 26 : 0;
+        int need = 0; for (auto& c : ss.ctls) need += c.kind == 'c' ? 50 : c.kind == 't' ? 26 : 0;
         int y = col.getY() + juce::jmax (0, (col.getHeight() - need) / 2);
         const int kw = nk > 0 ? body.getWidth() / nk : 0;
         int kx = body.getX();
@@ -677,7 +680,7 @@ void Panel::resized()
             else if (c.kind == 'c')
             {
                 auto& k = *combos[ci++];
-                k.label.setBounds (col.getX() + 2, y, col.getWidth() - 4, 15); k.box.setBounds (col.getX() + 2, y + 16, col.getWidth() - 4, 24); y += 44;
+                k.label.setBounds (col.getX() + 2, y, col.getWidth() - 4, 15); k.box.setBounds (col.getX() + 2, y + 16, col.getWidth() - 4, 24); y += 50;
             }
             else
             {

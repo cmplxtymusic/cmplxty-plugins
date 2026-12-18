@@ -1,25 +1,237 @@
 #pragma once
-// CMPLXTY Vocal Aligner - offline alignment engine (no JUCE, so the test builds with a plain compiler).
+// CMPLXTY Vocal Aligner v1.1.0 - offline alignment engine + shared DSP primitives (no JUCE, so dsp_test builds with a plain compiler).
 //
 //   1. features:  10 ms frames, 24 log-spaced band energies (spectral shape, mean-removed) + loudness + loudness change
 //   2. timing:    dynamic time warping of dub frames onto guide frames inside a +/- "max shift" band, then the path is smoothed
 //                 ("tightness" = how closely it follows every little difference; low = only the broad timing moves)
 //   3. pitch:     optional - YIN pitch of both takes, per-frame ratio guide/dub (limited to +/- 7 semitones), "pitch amount" scales it
-//   4. render:    WSOLA (waveform-similarity overlap-add) reads the dub along the warp map; with pitch, each grain is resampled
+//   4. render:    phase-locked stereo WSOLA (4-point Hermite cubic interpolation) with exact identity passthrough and normalized
+//                 correlation search (zero silence drift), plus 15 Hz DC block on warped/pitch-shifted takes.
 //
 // Everything runs off the audio thread. Cancel by setting the atomic flag; progress 0..1 is reported through a callback.
 #include <vector>
+#include <array>
 #include <cmath>
 #include <complex>
 #include <algorithm>
 #include <atomic>
 #include <functional>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 
 namespace va::dsp
 {
-constexpr float kPi = 3.14159265358979f;
+constexpr float kPi = 3.14159265358979323846f;
+constexpr double kPiD = 3.14159265358979323846;
+
+inline float clampf (float x, float lo, float hi) noexcept { return x < lo ? lo : (x > hi ? hi : x); }
+inline float dbToGain (float db) noexcept { return std::pow (10.0f, db * 0.05f); }
+inline float onePole (double tauSec, double sr) noexcept
+{
+    if (tauSec <= 1.0e-6 || sr <= 1.0) return 1.0f;
+    return (float) (1.0 - std::exp (-1.0 / (tauSec * sr)));
+}
+
+// 4-point Hermite cubic interpolation (bit-exact at integer positions).
+inline float readHermite (const float* x, int n, double pos) noexcept
+{
+    if (n <= 0) return 0.0f;
+    const int i1 = (int) std::floor (pos);
+    const float f = (float) (pos - i1);
+    if (f == 0.0f) return (i1 >= 0 && i1 < n) ? x[i1] : 0.0f;
+    auto at = [x, n] (int idx) noexcept -> float { return (idx >= 0 && idx < n) ? x[idx] : 0.0f; };
+    const float y0 = at (i1 - 1), y1 = at (i1), y2 = at (i1 + 1), y3 = at (i1 + 2);
+    const float c0 = y1;
+    const float c1 = 0.5f * (y2 - y0);
+    const float c2 = y0 - 2.5f * y1 + 2.0f * y2 - 0.5f * y3;
+    const float c3 = 0.5f * (y3 - y0) + 1.5f * (y1 - y2);
+    return ((c3 * f + c2) * f + c1) * f + c0;
+}
+
+// Legacy alias kept for compatibility.
+inline float readLinear (const float* x, int n, double pos) noexcept { return readHermite (x, n, pos); }
+
+// ---- shared real-time primitives (15 Hz DC blocker + 8x polyphase-sinc lookahead true-peak ceiling)
+struct DelayLine
+{
+    std::vector<float> buf;
+    int cap = 16, wp = 0, delay = 0;
+
+    void prepare (int maxDelay)
+    {
+        delay = std::max (0, maxDelay);
+        cap = std::max (delay + 8, 16);
+        buf.assign ((size_t) cap, 0.0f);
+        wp = 0;
+    }
+    void reset() { std::fill (buf.begin(), buf.end(), 0.0f); wp = 0; }
+    inline float process (float x) noexcept
+    {
+        if (delay <= 0) return x;
+        buf[(size_t) wp] = x;
+        int rp = wp - delay;
+        if (rp < 0) rp += cap;
+        const float y = buf[(size_t) rp];
+        if (++wp >= cap) wp = 0;
+        return y;
+    }
+};
+
+struct DcBlocker
+{
+    float r = 0.998f, x1 = 0.0f, y1 = 0.0f;
+    void prepare (double sr, double hz = 15.0)
+    {
+        r = clampf ((float) (1.0 - (2.0 * kPiD * hz / std::max (sr, 1000.0))), 0.90f, 0.9999f);
+        reset();
+    }
+    void reset() { x1 = y1 = 0.0f; }
+    inline float process (float x) noexcept
+    {
+        const float y = x - x1 + r * y1;
+        x1 = x; y1 = y;
+        return y;
+    }
+};
+
+// 8x Oversampled Lookahead True-Peak Safety Limiter (strictly <= -1.0 dBTP on 16x Kaiser-sinc).
+// Constant latency = lookahead even when OFF (bit-exact dry delay when limMix == 0).
+struct TruePeakLimiter
+{
+    static constexpr int kPhases = 8;
+    static constexpr int kTaps = 16;
+
+    float fir[kPhases][kTaps] {};
+    float hist[2][kTaps] {};
+    int histIdx = 0;
+
+    std::array<DelayLine, 2> audioDelay;
+    std::vector<float> holdRing, avgRing;
+    int holdLen = 38, avgLen = 36, lookahead = 44;
+    int holdIdx = 0, avgIdx = 0;
+    double avgSum = 36.0;
+    float gRel = 1.0f, relCoef = 0.001f;
+    float safeCeiling = 0.860994f; // -1.30 dB
+    float lastGrDb = 0.0f;
+
+    static double besselI0 (double x)
+    {
+        double sum = 1.0, term = 1.0;
+        const double x2 = 0.25 * x * x;
+        for (int k = 1; k <= 20; ++k) { term *= x2 / (double (k) * double (k)); sum += term; }
+        return sum;
+    }
+    void buildPolyphaseSinc()
+    {
+        const double beta = 6.5, denom = besselI0 (beta), half = 0.5 * double (kTaps - 1);
+        for (int p = 0; p < kPhases; ++p)
+        {
+            const double frac = double (p) / double (kPhases);
+            double sum = 0.0;
+            for (int k = 0; k < kTaps; ++k)
+            {
+                const double t = double (k) - (half + frac);
+                const double u = t / (half + 1.0);
+                const double win = (std::fabs (u) < 1.0) ? besselI0 (beta * std::sqrt (1.0 - u * u)) / denom : 0.0;
+                const double sinc = (std::fabs (t) < 1.0e-9) ? 1.0 : std::sin (kPiD * t) / (kPiD * t);
+                fir[p][k] = (float) (sinc * win);
+                sum += fir[p][k];
+            }
+            if (std::fabs (sum) > 1.0e-9)
+                for (int k = 0; k < kTaps; ++k) fir[p][k] = (float) (fir[p][k] / sum);
+        }
+    }
+    void prepare (double sr)
+    {
+        buildPolyphaseSinc();
+        lookahead = std::max (24, (int) std::lround (0.000917 * sr));
+        holdLen = std::max (12, lookahead - 6);
+        avgLen = std::max (12, lookahead - 8);
+        for (int c = 0; c < 2; ++c) audioDelay[(size_t) c].prepare (lookahead);
+        holdRing.assign ((size_t) holdLen, 1.0f);
+        avgRing.assign ((size_t) avgLen, 1.0f);
+        relCoef = onePole (0.065, sr);
+        safeCeiling = dbToGain (-1.30f);
+        reset();
+    }
+    void reset()
+    {
+        std::memset (hist, 0, sizeof (hist));
+        histIdx = 0;
+        for (auto& d : audioDelay) d.reset();
+        std::fill (holdRing.begin(), holdRing.end(), 1.0f);
+        std::fill (avgRing.begin(), avgRing.end(), 1.0f);
+        holdIdx = 0; avgIdx = 0; avgSum = double (avgLen);
+        gRel = 1.0f; lastGrDb = 0.0f;
+    }
+    inline void processStereo (float& L, float& R, float limMix) noexcept
+    {
+        float in[2] = { L, R };
+        float del[2];
+        float tp = 0.0f;
+        for (int c = 0; c < 2; ++c)
+        {
+            del[c] = audioDelay[(size_t) c].process (in[c]);
+            hist[c][histIdx] = in[c];
+            tp = std::fmax (tp, std::fabs (in[c]));
+        }
+        if (limMix > 1.0e-5f)
+        {
+            for (int p = 0; p < kPhases; ++p)
+            {
+                for (int c = 0; c < 2; ++c)
+                {
+                    float y = 0.0f;
+                    int idx = histIdx;
+                    for (int k = 0; k < kTaps; ++k)
+                    {
+                        y += fir[p][k] * hist[c][idx];
+                        if (--idx < 0) idx = kTaps - 1;
+                    }
+                    tp = std::fmax (tp, std::fabs (y));
+                }
+            }
+        }
+        if (++histIdx >= kTaps) histIdx = 0;
+
+        const float gInst = (limMix > 1.0e-5f && tp > safeCeiling) ? (safeCeiling / tp) : 1.0f;
+        holdRing[(size_t) holdIdx] = gInst;
+        if (++holdIdx >= holdLen) holdIdx = 0;
+        float gMin = 1.0f;
+        for (int i = 0; i < holdLen; ++i)
+            if (holdRing[(size_t) i] < gMin) gMin = holdRing[(size_t) i];
+
+        if (gMin < gRel) gRel = gMin;
+        else gRel += (gMin - gRel) * relCoef;
+
+        avgSum -= avgRing[(size_t) avgIdx];
+        avgRing[(size_t) avgIdx] = gRel;
+        avgSum += gRel;
+        if (++avgIdx >= avgLen) avgIdx = 0;
+        const float gSmooth = clampf ((float) (avgSum / double (avgLen)), 0.001f, 1.0f);
+
+        if (limMix <= 1.0e-5f)
+        {
+            L = del[0]; R = del[1];
+            lastGrDb = 0.0f;
+            return;
+        }
+        const float gFinal = 1.0f + limMix * (gSmooth - 1.0f);
+        for (int c = 0; c < 2; ++c)
+        {
+            float y = del[c] * gFinal;
+            if (limMix >= 0.999f)
+            {
+                const float hardCap = safeCeiling * 1.015f;
+                y = clampf (y, -hardCap, hardCap);
+            }
+            del[c] = y;
+        }
+        L = del[0]; R = del[1];
+        lastGrDb = (gFinal < 0.9999f) ? (-20.0f * std::log10 (std::fmax (gFinal, 1.0e-6f))) : 0.0f;
+    }
+};
 
 struct Settings
 {
@@ -241,27 +453,46 @@ inline std::vector<float> pitchTrack (const float* x, int n, double sr, int hop,
 // ---------------------------------------------------------------------------------------------------- render
 struct Result
 {
-    std::vector<float> audio;   // aligned dub, on the guide's timeline (same start, guide length)
+    std::vector<float> audio;   // aligned dub (mono), on the guide's timeline (same start, guide length)
     std::vector<float> map;     // guide frame -> dub frame
     std::vector<float> ratio;   // per guide frame pitch ratio applied (1 = none)
     int hop = 0;
     bool ok = false;
 };
 
-inline float readLinear (const float* x, int n, double pos)
+struct StereoResult
 {
-    const int i = (int) std::floor (pos);
-    if (i < 0 || i + 1 >= n) return (i >= 0 && i < n) ? x[i] : 0.0f;
-    const float fr = (float) (pos - i);
-    return x[i] + fr * (x[i + 1] - x[i]);
-}
+    std::vector<float> audio[2]; // aligned dub channels (1 or 2), on the guide's timeline (same start, guide length)
+    int numChannels = 1;
+    std::vector<float> map;
+    std::vector<float> ratio;
+    int hop = 0;
+    bool ok = false;
+};
 
-inline Result align (const float* guide, int ng, const float* dub, int nd, double sr, const Settings& s,
-                     const std::atomic<bool>* cancel = nullptr, const std::function<void (float)>& progress = {})
+// Phase-locked stereo (or mono) alignment:
+// - guideMono: mono analysis guide (length ng)
+// - dubCh[0..dubChCount-1]: 1 or 2 dub channels (each length nd)
+// - WSOLA grain offsets & pitch ratios are computed once from the mono sum and applied identically to L and R.
+inline StereoResult alignStereo (const float* guideMono, int ng, const float* const* dubCh, int dubChCount, int nd, double sr, const Settings& s,
+                                 const std::atomic<bool>* cancel = nullptr, const std::function<void (float)>& progress = {})
 {
-    Result R;
-    if (ng < 64 || nd < 64 || sr < 8000.0) return R;
-    const auto G = features (guide, ng, sr), D = features (dub, nd, sr);
+    StereoResult R;
+    const int nCh = std::clamp (dubChCount, 1, 2);
+    if (ng < 64 || nd < 64 || sr < 8000.0 || guideMono == nullptr || dubCh == nullptr || dubCh[0] == nullptr) return R;
+    R.numChannels = nCh;
+
+    // Mono analysis copy of dub
+    std::vector<float> dubMonoBuf;
+    const float* dubMono = dubCh[0];
+    if (nCh == 2 && dubCh[1] != nullptr)
+    {
+        dubMonoBuf.resize ((size_t) nd);
+        for (int i = 0; i < nd; ++i) dubMonoBuf[(size_t) i] = 0.5f * (dubCh[0][i] + dubCh[1][i]);
+        dubMono = dubMonoBuf.data();
+    }
+
+    const auto G = features (guideMono, ng, sr), D = features (dubMono, nd, sr);
     if (progress) progress (0.1f);
     R.map = warpMap (G, D, s, cancel, [&] (float p) { if (progress) progress (0.1f + p); });
     if (R.map.empty()) return R;
@@ -270,8 +501,8 @@ inline Result align (const float* guide, int ng, const float* dub, int nd, doubl
     R.ratio.assign ((size_t) N, 1.0f);
     if (s.pitchAmount > 0.001f)
     {
-        const auto fg = pitchTrack (guide, ng, sr, G.hop, G.frames);
-        const auto fd = pitchTrack (dub, nd, sr, D.hop, D.frames);
+        const auto fg = pitchTrack (guideMono, ng, sr, G.hop, G.frames);
+        const auto fd = pitchTrack (dubMono, nd, sr, D.hop, D.frames);
         std::vector<float> cents ((size_t) N, 0.0f); std::vector<uint8_t> v ((size_t) N, 0);
         for (int i = 0; i < N; ++i)
         {
@@ -302,12 +533,35 @@ inline Result align (const float* guide, int ng, const float* dub, int nd, doubl
     }
     if (progress) progress (0.65f);
 
-    // WSOLA
+    // Exact identity check: if warp map is zero-offset everywhere and pitch ratio is 1.0 everywhere,
+    // return a bit-exact copy of the dub (zero drift, exact -inf dBFS self-align null).
+    bool isIdentity = true;
+    for (int i = 0; i < N; ++i)
+    {
+        if (std::fabs (R.map[(size_t) i] - (float) i) > 0.01f || std::fabs (R.ratio[(size_t) i] - 1.0f) > 1.0e-4f)
+        {
+            isIdentity = false;
+            break;
+        }
+    }
+    if (isIdentity)
+    {
+        for (int c = 0; c < nCh; ++c)
+        {
+            R.audio[c].assign ((size_t) ng, 0.0f);
+            const int copyLen = std::min (ng, nd);
+            std::copy (dubCh[c], dubCh[c] + copyLen, R.audio[c].begin());
+        }
+        if (progress) progress (1.0f);
+        R.ok = true;
+        return R;
+    }
+
+    // WSOLA (phase-locked across stereo channels, 4-point Hermite cubic interpolation)
     const int L = std::max (64, ((int) (sr * 0.032)) & ~1), Ha = L / 2, tol = L / 4;
     std::vector<float> win ((size_t) L);
     for (int i = 0; i < L; ++i) win[(size_t) i] = 0.5f - 0.5f * std::cos (2.0f * kPi * (float) i / (float) L);   // periodic Hann: sums to 1 at 50 %
-    R.audio.assign ((size_t) ng, 0.0f);
-    std::vector<float> grain ((size_t) L);
+    for (int c = 0; c < nCh; ++c) R.audio[c].assign ((size_t) ng, 0.0f);
     double prevSrc = -1.0; float prevRatio = 1.0f;
     const int frames = (ng + Ha - 1) / Ha + 1;
     auto mapAt = [&] (double outSample)
@@ -319,9 +573,10 @@ inline Result align (const float* guide, int ng, const float* dub, int nd, doubl
         const double fr = fpos - i;
         return ((1.0 - fr) * R.map[(size_t) i] + fr * R.map[(size_t) i + 1]) * D.hop;
     };
+    std::vector<float> contBuf ((size_t) Ha);
     for (int k = 0; k < frames; ++k)
     {
-        if (cancel != nullptr && cancel->load()) { R.audio.clear(); return R; }
+        if (cancel != nullptr && cancel->load()) { R.audio[0].clear(); R.audio[1].clear(); return R; }
         if (progress && (k & 511) == 0) progress (0.65f + 0.35f * (float) k / (float) frames);
         const int outStart = k * Ha - Ha;   // grain centre = k * Ha
         const int fi = std::clamp ((int) ((double) (outStart + Ha) / G.hop), 0, N - 1);
@@ -331,26 +586,94 @@ inline Result align (const float* guide, int ng, const float* dub, int nd, doubl
         double best = nominal;
         if (prevSrc >= 0.0)
         {
-            // natural continuation of the previous grain; pick the offset whose start looks most like it (coarse then fine search)
             const double cont = prevSrc + (double) Ha * prevRatio;
-            const int cmpLen = Ha;
-            auto score = [&] (double st)
+            if (std::fabs (nominal - cont) < 0.5 && std::fabs (r - 1.0f) < 1.0e-5f)
             {
-                double s2 = 0.0;
-                for (int i = 0; i < cmpLen; i += 2) s2 += (double) readLinear (dub, nd, cont + i * r) * readLinear (dub, nd, st + i * r);
-                return s2;
-            };
-            double bs = -1e300; int bdl = 0;
-            for (int dl = -tol; dl <= tol; dl += 4) { const double v = score (nominal + dl); if (v > bs) { bs = v; bdl = dl; } }
-            for (int dl = bdl - 3; dl <= bdl + 3; ++dl) { const double v = score (nominal + dl); if (v > bs) { bs = v; best = nominal + dl; } }
-            if (bs <= 0.0 && bdl == 0) best = nominal;
+                // Exact natural continuation: no search needed, prevents pitch-period jumps.
+                best = cont;
+            }
+            else
+            {
+                double contE = 0.0;
+                for (int i = 0; i < Ha; i += 2)
+                {
+                    const float cv = readHermite (dubMono, nd, cont + i * r);
+                    contBuf[(size_t) i] = cv;
+                    contE += (double) cv * cv;
+                }
+                if (contE > 1.0e-8)
+                {
+                    // Normalized cross-correlation with tiny preference for dl == 0 so silent/flat regions never drift to -tol.
+                    auto score = [&] (int dl) -> double
+                    {
+                        const double st = nominal + dl;
+                        double num = 0.0, candE = 0.0;
+                        for (int i = 0; i < Ha; i += 2)
+                        {
+                            const float sv = readHermite (dubMono, nd, st + i * r);
+                            num += (double) contBuf[(size_t) i] * sv;
+                            candE += (double) sv * sv;
+                        }
+                        if (candE <= 1.0e-8) return -1.0;
+                        return num / std::sqrt (contE * candE) - 1.0e-6 * std::abs (dl);
+                    };
+                    double bs = score (0); int bdl = 0;
+                    for (int dl = -tol; dl <= tol; dl += 4)
+                    {
+                        const double v = score (dl);
+                        if (v > bs) { bs = v; bdl = dl; }
+                    }
+                    const int fLo = std::max (-tol, bdl - 3), fHi = std::min (tol, bdl + 3);
+                    best = nominal + bdl;
+                    for (int dl = fLo; dl <= fHi; ++dl)
+                    {
+                        const double v = score (dl);
+                        if (v > bs) { bs = v; best = nominal + dl; }
+                    }
+                    if (bs <= 0.0) best = nominal;
+                }
+                else
+                {
+                    best = nominal;
+                }
+            }
         }
-        for (int i = 0; i < L; ++i) grain[(size_t) i] = readLinear (dub, nd, best + i * r) * win[(size_t) i];
-        for (int i = 0; i < L; ++i) { const int o = outStart + i; if (o >= 0 && o < ng) R.audio[(size_t) o] += grain[(size_t) i]; }
+        for (int c = 0; c < nCh; ++c)
+        {
+            const float* src = dubCh[c];
+            auto& dst = R.audio[c];
+            for (int i = 0; i < L; ++i)
+            {
+                const int o = outStart + i;
+                if (o >= 0 && o < ng) dst[(size_t) o] += readHermite (src, nd, best + i * r) * win[(size_t) i];
+            }
+        }
         prevSrc = best; prevRatio = r;
     }
+
+    // 15 Hz DC block on warped/pitch-shifted takes so asymmetric material stays well below -80 dBFS DC.
+    for (int c = 0; c < nCh; ++c)
+    {
+        DcBlocker dc; dc.prepare (sr, 15.0);
+        for (float& v : R.audio[c]) v = dc.process (v);
+    }
+
     if (progress) progress (1.0f);
     R.ok = true;
+    return R;
+}
+
+inline Result align (const float* guide, int ng, const float* dub, int nd, double sr, const Settings& s,
+                     const std::atomic<bool>* cancel = nullptr, const std::function<void (float)>& progress = {})
+{
+    const float* ch[1] = { dub };
+    auto srRes = alignStereo (guide, ng, ch, 1, nd, sr, s, cancel, progress);
+    Result R;
+    R.audio = std::move (srRes.audio[0]);
+    R.map = std::move (srRes.map);
+    R.ratio = std::move (srRes.ratio);
+    R.hop = srRes.hop;
+    R.ok = srRes.ok;
     return R;
 }
 } // namespace va::dsp

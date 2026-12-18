@@ -1,17 +1,17 @@
 #pragma once
-#include "SmoothBypass.h"
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <juce_audio_formats/juce_audio_formats.h>
 #include "AlignDSP.h"
-#include "PresetKit.h"
 #include "UpdateCheck.h"
+#include "PresetKit.h"
+#include "SmoothBypass.h"
 
-// CMPLXTY Vocal Aligner.  Put it on the dub (double / harmony) track.
+// CMPLXTY Vocal Aligner v1.1.0 (offline dub-to-guide timing + pitch aligner, stereo end-to-end):
 //  - CAPTURE: while the host plays, the dub on the main input and the guide on the side-chain input are recorded against the song position
 //    (no side-chain? drop or load the guide as an audio file instead - files can also replace either take)
-//  - ALIGN:   the dub is time-warped (and, if asked, pitch-matched) to the guide on a background thread
-//  - then the plug-in plays the aligned dub in place of the original whenever the song position is inside the captured range,
-//    and EXPORT / drag-out gives you the aligned take as a WAV that starts at the song's beginning.
+//  - ALIGN:   the dub is time-warped (and, if asked, pitch-matched) to the guide on a background thread (phase-locked stereo WSOLA, 4-point Hermite)
+//  - then the plug-in plays the aligned dub in place of the original whenever the song position is inside the captured range (click-free 5 ms crossfade),
+//    with optional 8x polyphase-sinc lookahead true-peak ceiling (-1 dBTP, constant PDC), and EXPORT / drag-out gives you the aligned take as a WAV.
 class VocalAlignerProcessor final : public juce::AudioProcessor
 {
 public:
@@ -52,7 +52,14 @@ public:
     // ---- takes (message thread API) --------------------------------------------------------------------------------------------
     enum class Which { guide = 0, dub = 1, aligned = 2 };
     enum class Status { idle, capturing, aligning, ready };
-    struct Take { std::vector<float> data; juce::int64 origin = 0; int length = 0; double sr = 0.0; };
+    struct Take
+    {
+        std::vector<float> data[2];
+        int channels = 1;
+        juce::int64 origin = 0;
+        int length = 0;
+        double sr = 0.0;
+    };
 
     void startCapture();                 // arms both takes (guide only if the side-chain is connected)
     void stopCapture();                  // and aligns straight away if "Auto Align" is on and both takes exist
@@ -79,8 +86,10 @@ public:
 
     // test hooks
     void testSetTake (Which, const std::vector<float>& data, juce::int64 originSamples, double sr);
+    void testSetTakeStereo (Which, const std::vector<float>& left, const std::vector<float>& right, juce::int64 originSamples, double sr);
     bool testWaitAlign (int timeoutMs);
     std::vector<float> testAligned() const;
+    std::pair<std::vector<float>, std::vector<float>> testAlignedStereo() const;
 
 private:
     friend struct AlignJob;
@@ -101,8 +110,18 @@ private:
     std::unique_ptr<juce::Thread> worker;
     mutable juce::SpinLock msgLock;
     juce::String message;
-    std::atomic<float> *pTight = nullptr, *pShift = nullptr, *pPitchOn = nullptr, *pPitchAmt = nullptr, *pMonitor = nullptr, *pGain = nullptr, *pAuto = nullptr;
-    float gainSmooth = 1.0f;
+    std::atomic<float> *pTight = nullptr, *pShift = nullptr, *pPitchOn = nullptr, *pPitchAmt = nullptr,
+                       *pMonitor = nullptr, *pGain = nullptr, *pAuto = nullptr, *pTpLimit = nullptr;
+
+    // real-time smoothing & safety ceiling
+    float gainSmooth = 1.0f, gainCoef = 0.0014f;
+    float tpMixSmooth = 0.0f, tpMixStep = 0.004f;
+    float srcW[3] { 1.0f, 0.0f, 0.0f };   // 0=live, 1=aligned, 2=guide
+    float srcStep = 0.00417f;             // 5 ms crossfade
+    bool srcPrimed = false;
+    float lastTakeSamp[2][2] {};          // [0=aligned, 1=guide][L/R] for click-free fade-out at boundaries
+    va::dsp::TruePeakLimiter tpLimiter;
+
     // display overview (one min/max pair per 10 ms) - never touched by the audio thread
     struct PeakStore { juce::CriticalSection lock; std::vector<std::pair<float, float>> peaks[3]; juce::int64 origin[3] {}; int bin = 480; };
     mutable PeakStore peakStore;
