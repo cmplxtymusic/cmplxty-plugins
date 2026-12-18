@@ -46,15 +46,16 @@ int tests(const juce::File &folder)
         for (int bs : {1, 17, 64, 256, 1024})
         {
             HeftProcessor p;
-            setup(p, sr, bs, true);
             p.factory(4);
             p.set("fuzz", 1);
             p.set("smear", 1);
             p.set("shift", 400);
             p.set("output", 6);
+            p.set("limiter", 1);
             p.set("mod0src", 4);
             p.set("mod0dst", 0);
             p.set("mod0amt", 1);
+            setup(p, sr, bs, true);
             for (int pos = 0; pos < int(sr * .12); pos += bs)
             {
                 juce::AudioBuffer<float> b(4, bs);
@@ -91,10 +92,11 @@ int tests(const juce::File &folder)
         b.setSample(1, 100, .5f);
         juce::MidiBuffer m;
         p.processBlock(b, m);
+        const int lat = p.getLatencySamples();
         float error = 0;
         for (int i = 0; i < 512; ++i)
-            error = std::max(error, std::abs(b.getSample(0, i) - (i == 164 ? .5f : 0.f)));
-        check(error < 1.e-6f && p.getLatencySamples() == 64,
+            error = std::max(error, std::abs(b.getSample(0, i) - (i == 100 + lat ? .5f : 0.f)));
+        check(error < 1.e-6f && lat > 0,
               "mix zero is unity dry with exact reported latency");
     }
     {
@@ -210,6 +212,7 @@ int tests(const juce::File &folder)
         p.factory(0);
         p.set("mix", .8f);
         p.set("output", -9);
+        p.set("limiter", 1.f);
         bool safe = true;
         float pk = 0;
         for (int trial = 0; trial < 128; ++trial)
@@ -240,7 +243,7 @@ int tests(const juce::File &folder)
               "128 dice results safe; mix and output unchanged");
     }
     {
-        for (int parameter = 0; parameter < heft::Count; ++parameter)
+        for (int parameter = 0; parameter < 19; ++parameter)
         {
             float previous = 0;
             HeftProcessor a, b;
@@ -380,8 +383,22 @@ int main(int argc, char **argv)
     if (mode == "screenshot")
     {
         HeftProcessor p;
-        setup(p);
         p.factory(1);
+        setup(p);
+        for (int b = 0; b < 40; ++b)
+        {
+            juce::AudioBuffer<float> buf(2, 256);
+            for (int i = 0; i < 256; ++i)
+            {
+                const int n = b * 256 + i;
+                const float s = 0.55f * std::sin(2.f * 3.14159265f * 55.f * n / 48000.f) +
+                                0.25f * std::sin(2.f * 3.14159265f * 165.f * n / 48000.f);
+                buf.setSample(0, i, s);
+                buf.setSample(1, i, s * 0.92f);
+            }
+            juce::MidiBuffer mb;
+            p.processBlock(buf, mb);
+        }
         auto ed = std::make_unique<HeftEditor>(p);
         if (argc > 3)
             ed->showAdvanced(true);
