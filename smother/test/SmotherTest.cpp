@@ -796,6 +796,215 @@ int tests(const juce::File &folder)
         std::printf("    presets=%d  silent=%d\n", names.size(), silent);
     }
 
+    // ---------- v1.2.0: Internal Play / Stop button ----------
+    {
+        SmotherProcessor p;
+        setup(p, sr, 256);
+        p.factory(0);
+        p.set("output", 0);
+        p.set("masterott", 0);
+        check(!p.isInternalPlaying(), "internal play defaults to OFF on init");
+
+        // With host transport stopped and internalPlay OFF, output must be silent.
+        auto runBlocks = [&](int numSamples) {
+            juce::AudioBuffer<float> out(2, numSamples);
+            out.clear();
+            juce::AudioBuffer<float> blk(2, 256);
+            juce::MidiBuffer midi;
+            int pos = 0;
+            while (pos < numSamples)
+            {
+                const int n = std::min(256, numSamples - pos);
+                blk.setSize(2, n, false, false, true);
+                blk.clear();
+                p.processBlock(blk, midi);
+                out.copyFrom(0, pos, blk, 0, 0, n);
+                out.copyFrom(1, pos, blk, 1, 0, n);
+                pos += n;
+            }
+            return out;
+        };
+
+        auto idle = runBlocks(int(sr * 0.25));
+        check(rms(idle) == 0.0, "host-stopped + internalPlay OFF produces digital silence");
+
+        // Turn internal play ON -> drives audio & advances step indicator.
+        p.setInternalPlay(true);
+        check(p.isInternalPlaying(), "setInternalPlay(true) enables internal playback");
+        auto playingBuf = runBlocks(int(sr * 0.5));
+        check(rms(playingBuf) > 1.0e-3, "internalPlay ON drives audible pattern output when host is stopped");
+        check(p.playStep(0) >= 0, "internalPlay ON updates live step indicator");
+
+        // Turn internal play OFF -> stops firing and decays cleanly to silence.
+        p.setInternalPlay(false);
+        check(!p.isInternalPlaying(), "setInternalPlay(false) disables internal playback");
+        (void)runBlocks(int(sr * 2.5)); // let drum tails & reverb decay
+        auto afterStop = runBlocks(int(sr * 0.25));
+        check(rms(afterStop) < 1.0e-4, "internalPlay OFF decays cleanly to silence");
+        check(p.playStep(0) == -1, "internalPlay OFF resets live step indicator");
+        std::printf("    internalPlay rms_on=%.5f  rms_after_stop=%.6g\n", rms(playingBuf), rms(afterStop));
+    }
+
+    // ---------- v1.2.0: Split WAV drag-outs (FULL / K/S/C / TOPS) + Per-lane WAV & MIDI ----------
+    {
+        SmotherProcessor p;
+        setup(p, sr, 256);
+        p.factory(0);
+        p.set("output", 0);
+        p.set("masterott", 0);
+        p.set("swing", 0);
+        p.set("human", 0);
+        auto pat = blank(8);
+        pat.numLanes = 8;
+        // Distinct non-overlapping 16th-note steps (each step = 6000 samples at 120 BPM, 48 kHz)
+        // Lane 0 (Kick): step 0; Lane 1 (Snare): step 4; Lane 2 (Clap): step 8
+        // Lane 3 (ClosedHat): step 2; Lane 6 (Perc): step 6
+        for (int i = 0; i < 8; ++i)
+        {
+            pat.lanes[(size_t)i].decay = 0.08f;
+            pat.lanes[(size_t)i].env = smother::EnvShape::Snap;
+            pat.lanes[(size_t)i].level = 0.9f;
+        }
+        pat.lanes[0].drum = smother::DrumType::Kick;
+        pat.lanes[0].midiNote = 36;
+        pat.lanes[0].vel[0] = 1.0f;
+        pat.lanes[1].drum = smother::DrumType::Snare;
+        pat.lanes[1].midiNote = 38;
+        pat.lanes[1].vel[4] = 1.0f;
+        pat.lanes[2].drum = smother::DrumType::Clap;
+        pat.lanes[2].midiNote = 39;
+        pat.lanes[2].vel[8] = 1.0f;
+        pat.lanes[3].drum = smother::DrumType::ClosedHat;
+        pat.lanes[3].midiNote = 42;
+        pat.lanes[3].vel[2] = 1.0f;
+        pat.lanes[6].drum = smother::DrumType::Perc;
+        pat.lanes[6].midiNote = 37;
+        pat.lanes[6].vel[6] = 1.0f;
+        p.setPattern(pat);
+
+        auto loadWav = [](const juce::File &f) {
+            juce::AudioFormatManager fm;
+            fm.registerBasicFormats();
+            juce::AudioBuffer<float> buf;
+            std::unique_ptr<juce::AudioFormatReader> r(fm.createReaderFor(f));
+            if (r != nullptr && r->lengthInSamples > 0)
+            {
+                buf.setSize((int)r->numChannels, (int)r->lengthInSamples);
+                r->read(&buf, 0, (int)r->lengthInSamples, 0, true, true);
+            }
+            return buf;
+        };
+        auto stepRms = [](const juce::AudioBuffer<float> &b, int step) {
+            const int s0 = step * 6000;
+            const int len = std::min(4000, std::max(0, b.getNumSamples() - s0));
+            return len > 0 ? rms(b, s0, len) : 0.0;
+        };
+
+        juce::String err;
+        auto fFull = p.exportWav(err, SmotherProcessor::WavExportKind::Full);
+        check(fFull.existsAsFile() && err.isEmpty(), "FULL WAV export succeeds");
+        check(fFull.getFileName().endsWith("_Full.wav"), "FULL WAV has clean _Full.wav filename");
+        auto bFull = loadWav(fFull);
+        check(bFull.getNumSamples() == 96000, "FULL WAV is exact 1-bar length (PDC trimmed)");
+        // Check beat-1 onset is PDC-trimmed (energy right near sample 0, well before sample 48)
+        double earlyPeak = 0.0;
+        for (int i = 0; i < std::min(32, bFull.getNumSamples()); ++i)
+            earlyPeak = std::max(earlyPeak, (double)std::abs(bFull.getSample(0, i)));
+        check(earlyPeak > 1.0e-3, "FULL WAV trims 48-sample PDC so beat 1 starts sample-accurately");
+        check(stepRms(bFull, 0) > 1.0e-3 && stepRms(bFull, 2) > 1.0e-3 && stepRms(bFull, 4) > 1.0e-3 &&
+                  stepRms(bFull, 6) > 1.0e-3 && stepRms(bFull, 8) > 1.0e-3,
+              "FULL WAV contains all active K/S/C and Tops steps");
+
+        err.clear();
+        auto fKsc = p.exportWav(err, SmotherProcessor::WavExportKind::KicksSnaresClaps);
+        check(fKsc.existsAsFile() && err.isEmpty(), "K/S/C WAV export succeeds");
+        check(fKsc.getFileName().endsWith("_KicksSnaresClaps.wav"), "K/S/C WAV has clean filename");
+        auto bKsc = loadWav(fKsc);
+        check(stepRms(bKsc, 0) > 1.0e-3 && stepRms(bKsc, 4) > 1.0e-3 && stepRms(bKsc, 8) > 1.0e-3,
+              "K/S/C WAV contains Kick, Snare, and Clap energy");
+        check(stepRms(bKsc, 2) < 1.0e-4 && stepRms(bKsc, 6) < 1.0e-4,
+              "K/S/C WAV excludes ClosedHat and Perc");
+
+        err.clear();
+        auto fTops = p.exportWav(err, SmotherProcessor::WavExportKind::Tops);
+        check(fTops.existsAsFile() && err.isEmpty(), "TOPS WAV export succeeds");
+        check(fTops.getFileName().endsWith("_Tops.wav"), "TOPS WAV has clean filename");
+        auto bTops = loadWav(fTops);
+        check(stepRms(bTops, 2) > 1.0e-3 && stepRms(bTops, 6) > 1.0e-3,
+              "TOPS WAV contains ClosedHat and Perc energy");
+        check(stepRms(bTops, 0) < 1.0e-4 && stepRms(bTops, 4) < 1.0e-4 && stepRms(bTops, 8) < 1.0e-4,
+              "TOPS WAV excludes Kick, Snare, and Clap");
+
+        // Per-lane WAV (lane 3 = ClosedHat)
+        err.clear();
+        auto fLaneWav = p.exportWav(err, SmotherProcessor::WavExportKind::SingleLane, 3);
+        check(fLaneWav.existsAsFile() && err.isEmpty(), "per-lane WAV export succeeds");
+        check(fLaneWav.getFileName().endsWith("_CHAT.wav"), "per-lane WAV has clean lane filename");
+        auto bLane = loadWav(fLaneWav);
+        check(stepRms(bLane, 2) > 1.0e-3 && stepRms(bLane, 0) < 1.0e-4 && stepRms(bLane, 6) < 1.0e-4,
+              "per-lane WAV isolates only the requested lane");
+
+        // Per-lane MIDI (lane 3 = ClosedHat, note 42)
+        err.clear();
+        auto fLaneMid = p.exportMidi(err, 3);
+        check(fLaneMid.existsAsFile() && err.isEmpty(), "per-lane MIDI export succeeds");
+        check(fLaneMid.getFileName().endsWith("_CHAT.mid"), "per-lane MIDI has clean lane filename");
+        juce::MidiFile mf;
+        juce::FileInputStream mis(fLaneMid);
+        check(mis.openedOk() && mf.readFrom(mis) && mf.getNumTracks() == 1, "per-lane MIDI parses cleanly");
+        int laneNotes = 0, wrongNotes = 0;
+        if (auto *tr = mf.getTrack(0))
+        {
+            for (int i = 0; i < tr->getNumEvents(); ++i)
+            {
+                const auto &m = tr->getEventPointer(i)->message;
+                if (m.isNoteOn())
+                {
+                    ++laneNotes;
+                    if (m.getNoteNumber() != 42)
+                        ++wrongNotes;
+                }
+            }
+        }
+        check(laneNotes == 4 && wrongNotes == 0, "per-lane MIDI exports only that lane's note (42)");
+        std::printf("    split exports OK: full=%s ksc=%s tops=%s laneW=%s laneM=%s (notes=%d)\n",
+                    fFull.getFileName().toRawUTF8(), fKsc.getFileName().toRawUTF8(), fTops.getFileName().toRawUTF8(),
+                    fLaneWav.getFileName().toRawUTF8(), fLaneMid.getFileName().toRawUTF8(), laneNotes);
+    }
+
+    // ---------- v1.2.0: Adding lanes beyond 8 up to maxLanes (24) ----------
+    {
+        SmotherProcessor p;
+        setup(p, sr, 256);
+        p.factory(0);
+        check(p.pattern().numLanes == 8, "default preset starts with 8 lanes");
+        for (int k = 0; k < 20; ++k)
+            p.addLane();
+        auto pat = p.pattern();
+        check(pat.numLanes == smother::maxLanes && smother::maxLanes >= 16,
+              "addLane() expands cleanly up to maxLanes (>=16, now 24)");
+        for (int i = 8; i < pat.numLanes; ++i)
+            pat.lanes[(size_t)i].vel[(size_t)(i % 16)] = 0.85f;
+        p.setPattern(pat);
+        p.setTestClock(120, true);
+        auto b = renderClock(p, int(sr * 0.5), 120, 256);
+        int bad24 = 0;
+        for (int ch = 0; ch < 2; ++ch)
+            for (int s = 0; s < b.getNumSamples(); ++s)
+                if (!std::isfinite(b.getSample(ch, s)))
+                    ++bad24;
+        check(bad24 == 0 && rms(b) > 1.0e-3, "24-lane pattern renders cleanly with 0 NaN/Inf");
+
+        // State round-trip preserves all 24 lanes
+        juce::MemoryBlock mb;
+        p.getStateInformation(mb);
+        SmotherProcessor p2;
+        setup(p2, sr, 256);
+        p2.setStateInformation(mb.getData(), (int)mb.getSize());
+        check(p2.pattern().numLanes == smother::maxLanes, "state round-trip preserves all 24 lanes");
+        std::printf("    addLane maxLanes=%d  rms=%.5f  nonfinite=%d\n", pat.numLanes, rms(b), bad24);
+    }
+
     // Editor constructs and snapshots (for the screenshot path smoke).
     {
         SmotherProcessor p;

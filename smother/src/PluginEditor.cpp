@@ -68,6 +68,9 @@ SmotherLook::SmotherLook()
     setColour(juce::ToggleButton::textColourId, kInk());
     setColour(juce::ToggleButton::tickColourId, kInk());
     setColour(juce::ToggleButton::tickDisabledColourId, kDim());
+    setColour(juce::ScrollBar::thumbColourId, kBorderHi());
+    setColour(juce::ScrollBar::trackColourId, kWell());
+    setColour(juce::ScrollBar::backgroundColourId, kWell());
 }
 juce::Font SmotherLook::getLabelFont(juce::Label &) { return fontOf(bold, 10.5f); }
 juce::Font SmotherLook::getComboBoxFont(juce::ComboBox &) { return fontOf(face, 12); }
@@ -168,14 +171,81 @@ void SmotherLook::drawComboBox(juce::Graphics &g, int w, int h, bool, int, int, 
     g.fillPath(pth);
 }
 
+PlayButton::PlayButton() : juce::Button("PLAY")
+{
+    setClickingTogglesState(true);
+    setWantsKeyboardFocus(false);
+    setTooltip("Play / Stop pattern audition inside SMOTHER");
+}
+
+void PlayButton::paintButton(juce::Graphics &g, bool over, bool down)
+{
+    auto r = getLocalBounds().toFloat().reduced(0.5f);
+    const bool on = getToggleState();
+    if (on)
+        g.setColour(down ? juce::Colour(0xffd0d0d6) : (over ? juce::Colours::white : kInk()));
+    else
+        g.setColour(down ? juce::Colour(0xff2c2c32) : (over ? juce::Colour(0xff24242a) : kSurfaceHi()));
+    g.fillRoundedRectangle(r, 3.f);
+    g.setColour(on ? kInk() : (over ? kBorderHi() : kBorder()));
+    g.drawRoundedRectangle(r, 3.f, 1.f);
+
+    auto *look = dynamic_cast<SmotherLook *>(&getLookAndFeel());
+    const juce::Colour fg = on ? kBg() : kInk();
+    g.setColour(fg);
+    const float cy = r.getCentreY();
+    const float ix = r.getX() + 14.f;
+    if (on)
+    {
+        g.fillRect(ix - 4.f, cy - 4.f, 8.f, 8.f);
+    }
+    else
+    {
+        juce::Path tri;
+        tri.addTriangle(ix - 3.5f, cy - 4.5f, ix - 3.5f, cy + 4.5f, ix + 5.f, cy);
+        g.fillPath(tri);
+    }
+    g.setFont(look ? fontOf(look->bold, 11.5f) : juce::Font(juce::FontOptions(11.5f)));
+    g.drawText(on ? "STOP" : "PLAY", getLocalBounds().withTrimmedLeft(18), juce::Justification::centred, false);
+}
+
 GridView::GridView(SmotherProcessor &p) : proc(p) { setOpaque(false); }
+
+int GridView::desiredHeight(int viewportHeight) const
+{
+    const int rows = proc.pattern().numLanes + 1; // + ALL
+    const int baseRowH = std::max(kMinRowH, viewportHeight / 9);
+    if (rows <= 9)
+        return std::max(viewportHeight, rows * kMinRowH);
+    return rows * baseRowH;
+}
 
 juce::Rectangle<int> GridView::rowBounds(int visualRow) const
 {
     const int n = proc.pattern().numLanes + 1; // + ALL
     const int h = getHeight();
-    const int rowH = std::max(18, h / std::max(1, n));
+    const int rowH = std::max(24, h / std::max(1, n));
     return { 0, visualRow * rowH, getWidth(), rowH };
+}
+
+juce::Rectangle<int> GridView::laneWavChipBounds(int visualRow) const
+{
+    if (visualRow < 1)
+        return {};
+    auto rb = rowBounds(visualRow);
+    const int ch = std::min(19, std::max(14, rb.getHeight() - 8));
+    const int cy = rb.getCentreY() - ch / 2;
+    return { headerW - 48, cy, 21, ch };
+}
+
+juce::Rectangle<int> GridView::laneMidiChipBounds(int visualRow) const
+{
+    if (visualRow < 1)
+        return {};
+    auto rb = rowBounds(visualRow);
+    const int ch = std::min(19, std::max(14, rb.getHeight() - 8));
+    const int cy = rb.getCentreY() - ch / 2;
+    return { headerW - 24, cy, 21, ch };
 }
 
 juce::Rectangle<int> GridView::stepCell(int visualRow, int step, int length) const
@@ -191,29 +261,56 @@ void GridView::paint(juce::Graphics &g)
     auto p = proc.pattern();
     const int nL = p.numLanes;
     auto look = dynamic_cast<SmotherLook *>(&getLookAndFeel());
-    auto f = look ? fontOf(look->face, 11) : juce::Font(juce::FontOptions(11));
-    auto fb = look ? fontOf(look->bold, 10) : juce::Font(juce::FontOptions(10));
+    auto f = look ? fontOf(look->face, 10.5f) : juce::Font(juce::FontOptions(10.5f));
+    auto fb = look ? fontOf(look->bold, 10.f) : juce::Font(juce::FontOptions(10.f));
+    auto fChip = look ? fontOf(look->bold, 9.5f) : juce::Font(juce::FontOptions(9.5f));
 
     auto paintRow = [&](int visual, const juce::String &name, int length, int play, bool isAll,
                         const smother::Lane *ln) {
         auto rb = rowBounds(visual);
-        g.setColour(visual % 2 ? juce::Colour(0xff121214) : juce::Colour(0xff0f0f11));
+        const bool selectedLaneRow = !isAll && (proc.selectedLane == visual - 1);
+        g.setColour(selectedLaneRow ? juce::Colour(0xff17171b)
+                                    : (visual % 2 ? juce::Colour(0xff121214) : juce::Colour(0xff0f0f11)));
         g.fillRect(rb);
+        if (selectedLaneRow)
+        {
+            g.setColour(kInk());
+            g.fillRect(rb.getX(), rb.getY() + 2, 2, rb.getHeight() - 4);
+        }
         g.setColour(line);
         g.drawHorizontalLine(rb.getBottom() - 1, (float)rb.getX(), (float)rb.getRight());
         auto head = rb.withWidth(headerW).reduced(4, 2);
-        g.setColour(isAll ? accent : juce::Colours::white);
+        g.setColour(isAll ? accent : (selectedLaneRow ? juce::Colours::white : kInk()));
         g.setFont(fb);
-        g.drawText(name, head, juce::Justification::centredLeft);
-        if (ln != nullptr)
+        if (ln == nullptr)
         {
+            g.drawText(name, head.withTrimmedLeft(4), juce::Justification::centredLeft);
+        }
+        else
+        {
+            auto nameBox = juce::Rectangle<int>(rb.getX() + 7, rb.getY(), 46, rb.getHeight());
+            g.drawText(name, nameBox, juce::Justification::centredLeft, false);
             g.setFont(f);
             g.setColour(dim);
-            juce::String meta = juce::String(ln->length) + "  " +
+            juce::String meta = juce::String(ln->length) + " " +
                                 smother::rateNames[smother::clampi((int)ln->rate, 0, 5)];
             if (ln->doubleLen)
-                meta += "  x2";
-            g.drawText(meta, head.withTrimmedLeft(48), juce::Justification::centredRight);
+                meta += " x2";
+            auto metaBox = juce::Rectangle<int>(rb.getX() + 52, rb.getY(), headerW - 104, rb.getHeight());
+            g.drawText(meta, metaBox, juce::Justification::centredRight, false);
+
+            // Per-lane W (WAV) and M (MIDI) drag-out chips
+            auto drawMiniChip = [&](juce::Rectangle<int> box, const char *lbl, bool isHover) {
+                g.setColour(isHover ? juce::Colour(0xff2c2c34) : juce::Colour(0xff1a1a1f));
+                g.fillRoundedRectangle(box.toFloat(), 2.5f);
+                g.setColour(isHover ? kInk() : juce::Colour(0xff46464f));
+                g.drawRoundedRectangle(box.toFloat().reduced(0.5f), 2.5f, 1.f);
+                g.setFont(fChip);
+                g.setColour(isHover ? juce::Colours::white : juce::Colour(0xffd4d4dc));
+                g.drawText(lbl, box, juce::Justification::centred, false);
+            };
+            drawMiniChip(laneWavChipBounds(visual), "W", hoverChipRow == visual && hoverChipKind == 1);
+            drawMiniChip(laneMidiChipBounds(visual), "M", hoverChipRow == visual && hoverChipKind == 2);
         }
         const int cols = std::max(1, length);
         for (int s = 0; s < cols; ++s)
@@ -364,12 +461,56 @@ static int hitSleeve(const smother::Sleeve *list, int n, int length, int visual,
     return -1;
 }
 
+void GridView::mouseMove(const juce::MouseEvent &e)
+{
+    const auto pt = e.getPosition();
+    const int nL = proc.pattern().numLanes;
+    int newRow = -1, newKind = 0;
+    for (int v = 1; v <= nL; ++v)
+    {
+        if (laneWavChipBounds(v).contains(pt))
+        {
+            newRow = v;
+            newKind = 1;
+            break;
+        }
+        if (laneMidiChipBounds(v).contains(pt))
+        {
+            newRow = v;
+            newKind = 2;
+            break;
+        }
+    }
+    if (newRow != hoverChipRow || newKind != hoverChipKind)
+    {
+        hoverChipRow = newRow;
+        hoverChipKind = newKind;
+        setMouseCursor(newKind != 0 ? juce::MouseCursor::DraggingHandCursor : juce::MouseCursor::NormalCursor);
+        setTooltip(newKind == 1 ? "Drag lane WAV" : (newKind == 2 ? "Drag lane MIDI" : ""));
+        repaint();
+    }
+}
+
+void GridView::mouseExit(const juce::MouseEvent &)
+{
+    if (hoverChipRow != -1 || hoverChipKind != 0)
+    {
+        hoverChipRow = -1;
+        hoverChipKind = 0;
+        setMouseCursor(juce::MouseCursor::NormalCursor);
+        setTooltip("");
+        repaint();
+    }
+}
+
 void GridView::mouseDown(const juce::MouseEvent &e)
 {
     auto p = proc.pattern();
     const int nL = p.numLanes;
     downRow = -1;
     drag = None;
+    dragLaneIdx = -1;
+    laneDragStarted = false;
     for (int v = 0; v <= nL; ++v)
         if (rowBounds(v).contains(e.getPosition()))
             downRow = v;
@@ -377,6 +518,40 @@ void GridView::mouseDown(const juce::MouseEvent &e)
         return;
     const bool all = downRow == 0;
     const int lane = downRow - 1;
+
+    // Check per-lane WAV / MIDI drag-out chips first
+    if (!all)
+    {
+        if (laneWavChipBounds(downRow).contains(e.getPosition()))
+        {
+            proc.selectedLane = lane;
+            proc.selectedSleeve = -1;
+            proc.selectedAll = -1;
+            drag = DragLaneWav;
+            dragLaneIdx = lane;
+            repaint();
+            return;
+        }
+        if (laneMidiChipBounds(downRow).contains(e.getPosition()))
+        {
+            proc.selectedLane = lane;
+            proc.selectedSleeve = -1;
+            proc.selectedAll = -1;
+            drag = DragLaneMidi;
+            dragLaneIdx = lane;
+            repaint();
+            return;
+        }
+        if (e.getPosition().x < headerW)
+        {
+            proc.selectedLane = lane;
+            proc.selectedSleeve = -1;
+            proc.selectedAll = -1;
+            repaint();
+            return;
+        }
+    }
+
     const int length = all ? 16 : p.lanes[(size_t)lane].length;
     int edge = 0;
     const int si =
@@ -433,6 +608,32 @@ void GridView::mouseDrag(const juce::MouseEvent &e)
 {
     if (drag == None || downRow < 0)
         return;
+    if (drag == DragLaneWav || drag == DragLaneMidi)
+    {
+        if (laneDragStarted || e.getDistanceFromDragStart() < 4 || dragLaneIdx < 0)
+            return;
+        laneDragStarted = true;
+        juce::String err;
+        auto f = (drag == DragLaneWav)
+                     ? proc.exportWav(err, SmotherProcessor::WavExportKind::SingleLane, dragLaneIdx)
+                     : proc.exportMidi(err, dragLaneIdx);
+        lastError = err;
+        if (f.existsAsFile())
+        {
+            juce::DragAndDropContainer::performExternalDragDropOfFiles(
+                { f.getFullPathName() }, false, this,
+                [this]() {
+                    laneDragStarted = false;
+                    drag = None;
+                });
+        }
+        else
+        {
+            laneDragStarted = false;
+            drag = None;
+        }
+        return;
+    }
     auto p = proc.pattern();
     const bool all = dragAll != 0;
     const int lane = downRow - 1;
@@ -451,7 +652,6 @@ void GridView::mouseDrag(const juce::MouseEvent &e)
     if (drag == NewSleeve)
     {
         const int a = std::min(downStep, step), b = std::max(downStep, step);
-        // Preview is committed on mouseUp; stash in a temp via start*.
         startStart = a;
         startLen = b - a + 1;
         return;
@@ -525,16 +725,13 @@ void GridView::mouseUp(const juce::MouseEvent &)
     }
     drag = None;
     startLen = 0;
+    laneDragStarted = false;
 }
 
 void GridView::mouseDoubleClick(const juce::MouseEvent &e)
 {
     auto p = proc.pattern();
-    const bool all = downRow == 0;
     int edge = 0;
-    const int lane = downRow - 1;
-    const int length = all ? 16 : (lane >= 0 ? p.lanes[(size_t)lane].length : 16);
-    // Re-hit in case mouseDown didn't run on this path first.
     int vrow = -1;
     for (int v = 0; v <= p.numLanes; ++v)
         if (rowBounds(v).contains(e.getPosition()))
@@ -548,7 +745,7 @@ void GridView::mouseDoubleClick(const juce::MouseEvent &e)
         isAll ? hitSleeve(p.allSleeves.data(), p.allCount, len, 0, *this, e.getPosition(), edge)
               : hitSleeve(p.lanes[(size_t)ln].sleeves.data(), p.lanes[(size_t)ln].sleeveCount, len, vrow,
                           *this, e.getPosition(), edge);
-    juce::ignoreUnused(edge, length, all);
+    juce::ignoreUnused(edge);
     if (si < 0)
         return;
     auto &sv = isAll ? p.allSleeves[(size_t)si] : p.lanes[(size_t)ln].sleeves[(size_t)si];
@@ -556,27 +753,76 @@ void GridView::mouseDoubleClick(const juce::MouseEvent &e)
     proc.setPattern(p);
 }
 
-DragChip::DragChip(SmotherProcessor &p, bool m) : proc(p), midi(m) { setMouseCursor(juce::MouseCursor::DraggingHandCursor); }
+DragChip::DragChip(SmotherProcessor &p, Kind k) : proc(p), kind(k)
+{
+    setMouseCursor(juce::MouseCursor::DraggingHandCursor);
+    switch (kind)
+    {
+    case Kind::FullWav:
+        setTooltip("Drag full mix WAV loop");
+        break;
+    case Kind::KscWav:
+        setTooltip("Drag Kicks, Snares & Claps WAV loop");
+        break;
+    case Kind::TopsWav:
+        setTooltip("Drag Tops (hats, toms, perc & cymbals) WAV loop");
+        break;
+    case Kind::Midi:
+        setTooltip("Drag full pattern MIDI");
+        break;
+    }
+}
+
+void DragChip::mouseEnter(const juce::MouseEvent &)
+{
+    hover = true;
+    repaint();
+}
+
+void DragChip::mouseExit(const juce::MouseEvent &)
+{
+    hover = false;
+    repaint();
+}
+
 void DragChip::paint(juce::Graphics &g)
 {
-    g.setColour(juce::Colour(0xff1c1c20));
+    auto *look = dynamic_cast<SmotherLook *>(&getLookAndFeel());
+    g.setColour(hover ? juce::Colour(0xff282830) : juce::Colour(0xff1c1c20));
     g.fillRoundedRectangle(getLocalBounds().toFloat(), 3.f);
-    g.setColour(midi ? juce::Colour(0xffb0b0b0) : juce::Colour(0xffd0d0d0));
+    g.setColour(hover ? kInk() : (kind == Kind::Midi ? juce::Colour(0xff9a9aa2) : juce::Colour(0xffc6c6ce)));
     g.drawRoundedRectangle(getLocalBounds().toFloat().reduced(0.5f), 3.f, 1.f);
     g.setColour(juce::Colours::white);
-    g.setFont(11.f);
-    g.drawText(midi ? "DRAG MIDI" : "DRAG WAV", getLocalBounds(), juce::Justification::centred);
+    g.setFont(look ? fontOf(look->bold, 10.5f) : juce::Font(juce::FontOptions(10.5f)));
+    const char *label = "FULL WAV";
+    if (kind == Kind::KscWav)
+        label = "K/S/C WAV";
+    else if (kind == Kind::TopsWav)
+        label = "TOPS WAV";
+    else if (kind == Kind::Midi)
+        label = "MIDI";
+    g.drawText(label, getLocalBounds(), juce::Justification::centred, false);
 }
+
 void DragChip::mouseDrag(const juce::MouseEvent &e)
 {
     if (dragging || e.getDistanceFromDragStart() < 4)
         return;
     dragging = true;
     juce::String err;
-    auto f = midi ? proc.exportMidi(err) : proc.exportWav(err);
+    juce::File f;
+    if (kind == Kind::Midi)
+        f = proc.exportMidi(err);
+    else if (kind == Kind::KscWav)
+        f = proc.exportWav(err, SmotherProcessor::WavExportKind::KicksSnaresClaps);
+    else if (kind == Kind::TopsWav)
+        f = proc.exportWav(err, SmotherProcessor::WavExportKind::Tops);
+    else
+        f = proc.exportWav(err, SmotherProcessor::WavExportKind::Full);
     lastError = err;
     if (f.existsAsFile())
-        juce::DragAndDropContainer::performExternalDragDropOfFiles({ f.getFullPathName() }, false, this, [this]() { dragging = false; });
+        juce::DragAndDropContainer::performExternalDragDropOfFiles({ f.getFullPathName() }, false, this,
+                                                                   [this]() { dragging = false; });
     else
         dragging = false;
 }
@@ -627,7 +873,9 @@ void SampleDrop::filesDropped(const juce::StringArray &files, int, int)
 }
 
 SmotherEditor::SmotherEditor(SmotherProcessor &p)
-    : AudioProcessorEditor(&p), proc(p), grid(p), midiChip(p, true), wavChip(p, false), drop(p)
+    : AudioProcessorEditor(&p), proc(p), grid(p), fullWavChip(p, DragChip::Kind::FullWav),
+      kscWavChip(p, DragChip::Kind::KscWav), topsWavChip(p, DragChip::Kind::TopsWav),
+      midiChip(p, DragChip::Kind::Midi), drop(p)
 {
     setLookAndFeel(&look);
     setSize(1280, 820);
@@ -667,10 +915,14 @@ SmotherEditor::SmotherEditor(SmotherProcessor &p)
         if (i >= 0)
         {
             proc.factory(i);
+            updateGridSize();
             grid.repaint();
         }
     };
     addAndMakeVisible(presets);
+    playBtn.setToggleState(proc.isInternalPlaying(), juce::dontSendNotification);
+    playBtn.onClick = [this] { proc.setInternalPlay(playBtn.getToggleState()); };
+    addAndMakeVisible(playBtn);
     auto arm = [this](juce::Button &b) { addAndMakeVisible(b); };
     arm(save);
     arm(load);
@@ -684,12 +936,12 @@ SmotherEditor::SmotherEditor(SmotherProcessor &p)
     load.onClick = [this] { file(false); };
     addLane.onClick = [this] {
         proc.addLane();
-        resized();
+        updateGridSize();
         grid.repaint();
     };
     remLane.onClick = [this] {
         proc.removeLane();
-        resized();
+        updateGridSize();
         grid.repaint();
     };
     stepMode.setClickingTogglesState(true);
@@ -726,9 +978,14 @@ SmotherEditor::SmotherEditor(SmotherProcessor &p)
         proc.clearSample(proc.selectedLane);
         drop.repaint();
     };
-    addAndMakeVisible(grid);
+    gridViewport.setViewedComponent(&grid, false);
+    gridViewport.setScrollBarsShown(true, false);
+    gridViewport.setScrollBarThickness(8);
+    addAndMakeVisible(gridViewport);
+    addAndMakeVisible(fullWavChip);
+    addAndMakeVisible(kscWavChip);
+    addAndMakeVisible(topsWavChip);
     addAndMakeVisible(midiChip);
-    addAndMakeVisible(wavChip);
     addAndMakeVisible(drop);
     addAndMakeVisible(status);
     addAndMakeVisible(inspTitle);
@@ -846,10 +1103,11 @@ void SmotherEditor::resized()
     const int W = getWidth(), H = getHeight();
     headerRect = { 0, 0, W, 50 };
 
-    // Header: brand (left 190) ... preset / save / load ... toggles (right)
-    presets.setBounds(200, 12, 210, 26);
-    save.setBounds(418, 12, 58, 26);
-    load.setBounds(480, 12, 58, 26);
+    // Header: brand (left 170) ... PLAY ... preset / save / load ... toggles (right)
+    playBtn.setBounds(174, 12, 84, 26);
+    presets.setBounds(268, 12, 204, 26);
+    save.setBounds(480, 12, 56, 26);
+    load.setBounds(542, 12, 56, 26);
 
     int rx = W - 14;
     bypassBtn.setBounds(rx - 84, 12, 84, 26);
@@ -861,11 +1119,13 @@ void SmotherEditor::resized()
     // Bottom status strip
     statusRect = { 10, H - 38, W - 20, 28 };
     auto bot = statusRect;
-    midiChip.setBounds(bot.removeFromRight(104).reduced(2, 3));
-    wavChip.setBounds(bot.removeFromRight(104).reduced(2, 3));
-    stepMode.setBounds(bot.removeFromLeft(78).reduced(2, 3));
-    sleeveMode.setBounds(bot.removeFromLeft(88).reduced(2, 3));
-    status.setBounds(bot.reduced(10, 2));
+    midiChip.setBounds(bot.removeFromRight(62).reduced(2, 3));
+    topsWavChip.setBounds(bot.removeFromRight(84).reduced(2, 3));
+    kscWavChip.setBounds(bot.removeFromRight(88).reduced(2, 3));
+    fullWavChip.setBounds(bot.removeFromRight(84).reduced(2, 3));
+    stepMode.setBounds(bot.removeFromLeft(74).reduced(2, 3));
+    sleeveMode.setBounds(bot.removeFromLeft(84).reduced(2, 3));
+    status.setBounds(bot.reduced(8, 2));
 
     // Telemetry strip: scope + output meters
     const int telTop = statusRect.getY() - 8 - 118;
@@ -894,10 +1154,7 @@ void SmotherEditor::resized()
         labels[smother::Seq].setBounds(seqCell.removeFromTop(14));
         seqBox->setBounds(seqCell.withSizeKeepingCentre(seqCell.getWidth() - 6, 26));
         inner.removeFromLeft(8);
-        auto laneBtns = inner.removeFromRight(150);
-        addLane.setBounds(laneBtns.removeFromLeft(75).withSizeKeepingCentre(70, 26));
-        remLane.setBounds(laneBtns.withSizeKeepingCentre(70, 26));
-        inner.removeFromRight(8);
+
         const int ids[] = { smother::Swing, smother::Human, smother::SleeveHuman, smother::MasterHP,
                             smother::MasterLP, smother::MasterOTT, smother::Output };
         const int cw = inner.getWidth() / 7;
@@ -968,11 +1225,28 @@ void SmotherEditor::resized()
     layoutKnob(depth, depthL, slvK.removeFromLeft(sw));
     layoutKnob(curve, curveL, slvK);
 
-    grid.setBounds(gridCard.reduced(6, 0).withTrimmedTop(34).withTrimmedBottom(6));
+    // + LANE / - LANE in SEQUENCER card header
+    remLane.setBounds(gridCard.getRight() - 10 - 64, gridCard.getY() + 6, 64, 22);
+    addLane.setBounds(remLane.getX() - 6 - 64, gridCard.getY() + 6, 64, 22);
+
+    gridViewport.setBounds(gridCard.reduced(6, 0).withTrimmedTop(34).withTrimmedBottom(6));
+    updateGridSize();
+}
+
+void SmotherEditor::updateGridSize()
+{
+    auto vb = gridViewport.getLocalBounds();
+    if (vb.getWidth() <= 0 || vb.getHeight() <= 0)
+        return;
+    const int desiredH = grid.desiredHeight(vb.getHeight());
+    const bool needsScroll = desiredH > vb.getHeight();
+    const int contentW = std::max(1, vb.getWidth() - (needsScroll ? gridViewport.getScrollBarThickness() : 0));
+    grid.setSize(contentW, desiredH);
+    lastLaneCount = proc.pattern().numLanes;
 }
 
 void SmotherEditor::drawCard(juce::Graphics &g, juce::Rectangle<int> area, const juce::String &title,
-                             const juce::String &subtitle) const
+                             const juce::String &subtitle, int subtitleRightTrim) const
 {
     auto r = area.toFloat().reduced(0.5f);
     g.setColour(juce::Colour(0xff141416));
@@ -986,7 +1260,7 @@ void SmotherEditor::drawCard(juce::Graphics &g, juce::Rectangle<int> area, const
     {
         g.setColour(juce::Colour(0xff4c4c52));
         g.setFont(fontOf(look.face, 10.5f));
-        g.drawText(subtitle, area.getX() + 14, area.getY() + 9, area.getWidth() - 28, 16,
+        g.drawText(subtitle, area.getX() + 14, area.getY() + 9, std::max(0, area.getWidth() - 28 - subtitleRightTrim), 16,
                    juce::Justification::centredRight, false);
     }
     g.setColour(juce::Colour(0xff202024));
@@ -1089,10 +1363,10 @@ void SmotherEditor::paint(juce::Graphics &g)
     g.drawText("SMOTHER", 16, 28, 120, 16, juce::Justification::centredLeft, false);
     g.setColour(juce::Colour(0xff4c4c52));
     g.setFont(fontOf(look.bold, 10.5f));
-    g.drawText("v1.1.0", 108, 12, 60, 14, juce::Justification::centredLeft, false);
+    g.drawText("v1.2.0", 108, 12, 60, 14, juce::Justification::centredLeft, false);
 
     drawCard(g, masterCard, "MASTER", "GROOVE  |  M.HP / M.LP  |  M.OTT  |  OUTPUT");
-    drawCard(g, gridCard, "SEQUENCER", "STEPS  |  SLEEVES  |  ALL ROW");
+    drawCard(g, gridCard, "SEQUENCER", "STEPS  |  SLEEVES  |  DRAG W/M PER LANE", 148);
     drawCard(g, laneCard, "LANE", "");
     drawCard(g, sleeveCard, "SLEEVE", "ATTACK  |  RELEASE  |  DEPTH  |  CURVE");
 
@@ -1149,17 +1423,27 @@ void SmotherEditor::paint(juce::Graphics &g)
 
 void SmotherEditor::timerCallback()
 {
+    if (proc.pattern().numLanes != lastLaneCount)
+        updateGridSize();
+    const bool playingNow = proc.isInternalPlaying();
+    if (playBtn.getToggleState() != playingNow)
+        playBtn.setToggleState(playingNow, juce::dontSendNotification);
+
     grid.repaint();
     drop.repaint();
-    if (!midiChip.lastError.isEmpty())
+    juce::String errMsg;
+    for (auto *chip : { &fullWavChip, &kscWavChip, &topsWavChip, &midiChip })
     {
-        status.setText(midiChip.lastError, juce::dontSendNotification);
-        midiChip.lastError.clear();
+        if (!chip->lastError.isEmpty())
+        {
+            errMsg = chip->lastError;
+            chip->lastError.clear();
+        }
     }
-    if (!wavChip.lastError.isEmpty())
+    if (!grid.lastError.isEmpty())
     {
-        status.setText(wavChip.lastError, juce::dontSendNotification);
-        wavChip.lastError.clear();
+        errMsg = grid.lastError;
+        grid.lastError.clear();
     }
     dispPeakL = proc.outPeakL.load();
     dispPeakR = proc.outPeakR.load();
@@ -1176,15 +1460,14 @@ void SmotherEditor::timerCallback()
     const float pk = std::max(dispPeakL, dispPeakR);
     const float pkDb = 20.f * std::log10(std::max(pk, 1.0e-5f));
     juce::String txt;
-    txt << "[ SMOTHER 1.1.0 ]  |  " << juce::String(bpm, 1) << " BPM  |  STEP " << (ps < 0 ? juce::String("--") : juce::String(ps + 1))
-        << "  |  " << proc.pattern().numLanes << " LANES  |  PDC " << proc.getLatencySamples() << " smp"
-        << "  |  AUTOGAIN " << onOff(val(smother::AutoGain) >= 0.5f)
-        << "  |  TP LIMIT " << onOff(val(smother::TpLimit) >= 0.5f)
-        << "  |  BYPASS " << onOff(val(smother::Bypass) >= 0.5f)
-        << "  |  OUT " << (pkDb <= -59.f ? juce::String("-inf") : juce::String(pkDb, 1)) << " dB"
-        << "  |  GR " << juce::String(dispGrDb, 1) << " dB";
-    if (midiChip.lastError.isEmpty() && wavChip.lastError.isEmpty())
-        status.setText(txt, juce::dontSendNotification);
+    txt << "[ SMOTHER 1.2.0 ] | " << juce::String(bpm, 1) << " BPM | STEP "
+        << (ps < 0 ? juce::String("--") : juce::String(ps + 1)) << " | " << proc.pattern().numLanes << "/"
+        << smother::maxLanes << " LANES | PDC " << proc.getLatencySamples() << " smp"
+        << " | AG " << onOff(val(smother::AutoGain) >= 0.5f)
+        << " | TP " << onOff(val(smother::TpLimit) >= 0.5f)
+        << " | OUT " << (pkDb <= -59.f ? juce::String("-inf") : juce::String(pkDb, 1)) << " dB"
+        << " | GR " << juce::String(dispGrDb, 1) << " dB";
+    status.setText(errMsg.isNotEmpty() ? errMsg : txt, juce::dontSendNotification);
     repaint(scopeCard.getUnion(meterCard).getUnion(statusRect));
     syncInspector();
 }

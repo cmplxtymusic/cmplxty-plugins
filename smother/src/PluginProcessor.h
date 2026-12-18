@@ -39,6 +39,9 @@ class SmotherProcessor final : public juce::AudioProcessor
     void clearSample(int lane);
 
     void setTestClock(double bpm, bool on);
+    void setInternalPlay(bool on) noexcept;
+    bool isInternalPlaying() const noexcept { return internalPlay.load(std::memory_order_relaxed); }
+    void toggleInternalPlay() noexcept { setInternalPlay(!isInternalPlaying()); }
     double tempo() const noexcept { return bpm.load(); }
     int playStep(int lane) const noexcept
     {
@@ -48,10 +51,21 @@ class SmotherProcessor final : public juce::AudioProcessor
     }
     int allPlayStep() const noexcept { return allStep.load(); }
 
+    enum class WavExportKind
+    {
+        Full = 0,
+        KicksSnaresClaps,
+        Tops,
+        SingleLane
+    };
     juce::File exportFolder() const;
-    juce::File exportMidi(juce::String &err) const;
-    juce::File exportWav(juce::String &err);
+    juce::String currentPresetTag() const;
+    juce::String laneExportTag(const smother::Pattern &p, int lane) const;
+    juce::File exportMidi(juce::String &err, int singleLane = -1) const;
+    juce::File exportWav(juce::String &err, WavExportKind kind = WavExportKind::Full, int singleLane = -1);
     void renderPattern(juce::AudioBuffer<float> &out, double sr, double tempoBpm, int loops = 1);
+    void renderPatternFiltered(juce::AudioBuffer<float> &out, double sr, double tempoBpm, int loops,
+                               WavExportKind kind, int singleLane = -1, bool trimPdc = true);
 
     // Test hooks.
     void recordHits(bool on);
@@ -89,6 +103,9 @@ class SmotherProcessor final : public juce::AudioProcessor
     double internalPpq = 0, sampleRate = 48000;
     std::atomic<double> testBpm{ 120 };
     std::atomic<bool> testClock{ false };
+    std::atomic<bool> internalPlay{ false };
+    bool wasInternalPlaying = false;
+    bool wasHostPlaying = false;
     uint32_t patternGen = 1, engineGen = 0;
     std::vector<float> monoScratch;
     std::array<std::atomic<float>, smother::Engine::kScopeSize> scopeSnap{};

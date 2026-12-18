@@ -9,7 +9,7 @@
 
 namespace smother
 {
-inline constexpr int maxSteps = 32, maxLanes = 16, maxSleeves = 16, maxVoices = 8, kitCount = 12;
+inline constexpr int maxSteps = 32, maxLanes = 24, maxSleeves = 16, maxVoices = 8, kitCount = 12;
 inline constexpr int drumCount = 8, rateCount = 6, sleeveTypeCount = 8, envCount = 4;
 inline constexpr const char *kitNames[] = { "IRON", "VOID",  "GLASS", "DUST",  "PULSE", "SLATE",
                                             "SPARK", "MOSS",  "GRID",  "RUST",  "FLARE", "CORE" };
@@ -303,6 +303,11 @@ inline int defaultMidi(DrumType d, int ordinal)
 }
 
 inline const char *drumLabel(DrumType d) { return drumNames[clampi((int)d, 0, drumCount - 1)]; }
+
+inline bool isKickSnareClap(DrumType d) noexcept
+{
+    return d == DrumType::Kick || d == DrumType::Snare || d == DrumType::Clap;
+}
 
 inline void initDefaultLanes(Pattern &p, int kit = 0)
 {

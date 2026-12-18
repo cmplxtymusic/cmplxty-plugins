@@ -226,6 +226,8 @@ void SmotherProcessor::prepareToPlay(double sr, int)
         engineGen = patternGen;
     }
     internalPpq = 0;
+    wasInternalPlaying = false;
+    wasHostPlaying = false;
 }
 
 void SmotherProcessor::processBlock(juce::AudioBuffer<float> &buffer, juce::MidiBuffer &midi)
@@ -262,19 +264,42 @@ void SmotherProcessor::processBlock(juce::AudioBuffer<float> &buffer, juce::Midi
             }
             playing = pos->getIsPlaying();
         }
+    const bool hostIsPlaying = playing;
     if (testClock.load())
     {
         hostBpm = testBpm.load();
         playing = true;
         ppq = internalPpq;
         haveHost = true;
+        wasInternalPlaying = false;
     }
-    else if (!playing && wrapperType == wrapperType_Standalone && s.value[smother::Seq] >= 0.5f)
+    else if (hostIsPlaying)
     {
+        // Host DAW transport takes priority and syncs cleanly; disengage internal audition toggle on host start.
+        if (!wasHostPlaying && internalPlay.load(std::memory_order_relaxed))
+            internalPlay.store(false, std::memory_order_relaxed);
+        wasInternalPlaying = false;
+    }
+    else if (internalPlay.load(std::memory_order_relaxed))
+    {
+        if (!wasInternalPlaying)
+            internalPpq = 0.0;
         playing = true;
         ppq = internalPpq;
         haveHost = true;
+        wasInternalPlaying = true;
     }
+    else
+    {
+        wasInternalPlaying = false;
+        if (wrapperType == wrapperType_Standalone && s.value[smother::Seq] >= 0.5f)
+        {
+            playing = true;
+            ppq = internalPpq;
+            haveHost = true;
+        }
+    }
+    wasHostPlaying = hostIsPlaying;
     if (!std::isfinite(hostBpm) || hostBpm < 10 || hostBpm > 400)
         hostBpm = 120;
     bpm.store(hostBpm);
@@ -433,6 +458,11 @@ void SmotherProcessor::setTestClock(double b, bool on)
         internalPpq = 0;
 }
 
+void SmotherProcessor::setInternalPlay(bool on) noexcept
+{
+    internalPlay.store(on, std::memory_order_relaxed);
+}
+
 void SmotherProcessor::factory(int n)
 {
     n = juce::jlimit(0, smother::presetCount - 1, n);
@@ -517,24 +547,60 @@ juce::File SmotherProcessor::exportFolder() const
     return juce::File::getSpecialLocation(juce::File::userDocumentsDirectory).getChildFile("CMPLXTY SMOTHER");
 }
 
-juce::File SmotherProcessor::exportMidi(juce::String &err) const
+juce::String SmotherProcessor::currentPresetTag() const
+{
+    const int idx = juce::jlimit(0, smother::presetCount - 1, lastPreset);
+    juce::String name = safeName(smother::presetNames[idx]).replaceCharacter(' ', '_');
+    return name.isEmpty() ? "Pattern" : name;
+}
+
+juce::String SmotherProcessor::laneExportTag(const smother::Pattern &p, int lane) const
+{
+    if (lane < 0 || lane >= p.numLanes)
+        return "Lane";
+    const auto drum = p.lanes[(size_t)lane].drum;
+    int sameCount = 0;
+    int ordinal = 0;
+    for (int i = 0; i < p.numLanes; ++i)
+    {
+        if (p.lanes[(size_t)i].drum == drum)
+        {
+            if (i < lane)
+                ++ordinal;
+            ++sameCount;
+        }
+    }
+    juce::String base = safeName(smother::drumLabel(drum)).replaceCharacter(' ', '_');
+    if (sameCount > 1)
+        base += "_" + juce::String(ordinal + 1);
+    return base;
+}
+
+juce::File SmotherProcessor::exportMidi(juce::String &err, int singleLane) const
 {
     auto p = pattern();
+    if (singleLane >= 0 && singleLane >= p.numLanes)
+    {
+        err = "Invalid lane index";
+        return {};
+    }
     const float swing = juce::jlimit(0.f, 1.f, values[smother::Swing]->load());
     const float human = juce::jlimit(0.f, 1.f, values[smother::Human]->load());
     constexpr int tpq = 960;
     juce::MidiMessageSequence seqq;
-    seqq.addEvent(juce::MidiMessage::textMetaEvent(3, "SMOTHER"), 0);
+    const juce::String trackTitle =
+        singleLane >= 0 ? ("SMOTHER " + laneExportTag(p, singleLane)) : juce::String("SMOTHER");
+    seqq.addEvent(juce::MidiMessage::textMetaEvent(3, trackTitle), 0);
     seqq.addEvent(juce::MidiMessage::tempoMetaEvent(int(std::lround(60'000'000.0 / tempo()))), 0);
     seqq.addEvent(juce::MidiMessage::timeSignatureMetaEvent(4, 4), 0);
     int notes = 0;
-    // Export enough loops so every lane's polymeter completes at least once in a common window
-    // of 4 beats (one bar at 1/16 x 16) times the LCM-ish 8 bars, enough for tests.
     const double window = 16.0; // 4 bars
-    for (int ln = 0; ln < p.numLanes; ++ln)
+    const int lnStart = singleLane >= 0 ? singleLane : 0;
+    const int lnEnd = singleLane >= 0 ? (singleLane + 1) : p.numLanes;
+    for (int ln = lnStart; ln < lnEnd; ++ln)
     {
         const auto &lane = p.lanes[(size_t)ln];
-        if (!lane.enabled || lane.mute)
+        if (singleLane < 0 && (!lane.enabled || lane.mute))
             continue;
         const int length = juce::jlimit(1, smother::maxSteps, lane.length);
         const double loop = smother::laneLoopBeats(lane);
@@ -562,7 +628,8 @@ juce::File SmotherProcessor::exportMidi(juce::String &err) const
     }
     if (notes == 0)
     {
-        err = "The pattern is empty";
+        err = singleLane >= 0 ? ("Lane " + laneExportTag(p, singleLane) + " has no steps")
+                              : juce::String("The pattern is empty");
         return {};
     }
     seqq.addEvent(juce::MidiMessage::endOfTrack(), window * tpq);
@@ -577,7 +644,10 @@ juce::File SmotherProcessor::exportMidi(juce::String &err) const
         err = "Can't create " + dir.getFullPathName();
         return {};
     }
-    const auto f = dir.getChildFile(safeName("SMOTHER pattern") + ".mid");
+    juce::String fileBase = "SMOTHER_" + currentPresetTag();
+    if (singleLane >= 0)
+        fileBase += "_" + laneExportTag(p, singleLane);
+    const auto f = dir.getChildFile(safeName(fileBase) + ".mid");
     f.deleteFile();
     juce::FileOutputStream os(f);
     if (!os.openedOk() || !mf.writeTo(os, 1))
@@ -590,6 +660,12 @@ juce::File SmotherProcessor::exportMidi(juce::String &err) const
 
 void SmotherProcessor::renderPattern(juce::AudioBuffer<float> &out, double sr, double tempoBpm, int loops)
 {
+    renderPatternFiltered(out, sr, tempoBpm, loops, WavExportKind::Full, -1, false);
+}
+
+void SmotherProcessor::renderPatternFiltered(juce::AudioBuffer<float> &out, double sr, double tempoBpm, int loops,
+                                             WavExportKind kind, int singleLane, bool trimPdc)
+{
     smother::Settings s;
     for (int i = 0; i < smother::Count; ++i)
     {
@@ -600,6 +676,45 @@ void SmotherProcessor::renderPattern(juce::AudioBuffer<float> &out, double sr, d
     }
     s.value[smother::Seq] = 1;
     auto p = pattern();
+    if (kind == WavExportKind::KicksSnaresClaps)
+    {
+        for (int i = 0; i < p.numLanes; ++i)
+        {
+            if (!smother::isKickSnareClap(p.lanes[(size_t)i].drum))
+            {
+                p.lanes[(size_t)i].enabled = false;
+                p.lanes[(size_t)i].solo = false;
+            }
+        }
+    }
+    else if (kind == WavExportKind::Tops)
+    {
+        for (int i = 0; i < p.numLanes; ++i)
+        {
+            if (smother::isKickSnareClap(p.lanes[(size_t)i].drum))
+            {
+                p.lanes[(size_t)i].enabled = false;
+                p.lanes[(size_t)i].solo = false;
+            }
+        }
+    }
+    else if (kind == WavExportKind::SingleLane)
+    {
+        for (int i = 0; i < p.numLanes; ++i)
+        {
+            if (i == singleLane)
+            {
+                p.lanes[(size_t)i].enabled = true;
+                p.lanes[(size_t)i].mute = false;
+                p.lanes[(size_t)i].solo = false;
+            }
+            else
+            {
+                p.lanes[(size_t)i].enabled = false;
+                p.lanes[(size_t)i].solo = false;
+            }
+        }
+    }
     // Loop length is the ALL-row bar (4 beats) times requested loops, which covers polymeter lanes.
     const double loopBeats = 4.0;
     loops = std::max(1, loops);
@@ -609,20 +724,47 @@ void SmotherProcessor::renderPattern(juce::AudioBuffer<float> &out, double sr, d
     smother::Engine e;
     e.prepare(sr, s);
     e.setPattern(p);
-    out.setSize(2, N);
-    out.clear();
-    e.setTransport(tempoBpm, 0, true);
-    e.process(out.getWritePointer(0), out.getWritePointer(1), N);
+    const int pdc = trimPdc ? std::max(0, e.getLatencySamples()) : 0;
+    if (pdc > 0)
+    {
+        juce::AudioBuffer<float> tmp(2, N + pdc);
+        tmp.clear();
+        e.setTransport(tempoBpm, 0, true);
+        e.process(tmp.getWritePointer(0), tmp.getWritePointer(1), N + pdc);
+        out.setSize(2, N);
+        out.copyFrom(0, 0, tmp, 0, pdc, N);
+        out.copyFrom(1, 0, tmp, 1, pdc, N);
+    }
+    else
+    {
+        out.setSize(2, N);
+        out.clear();
+        e.setTransport(tempoBpm, 0, true);
+        e.process(out.getWritePointer(0), out.getWritePointer(1), N);
+    }
 }
 
-juce::File SmotherProcessor::exportWav(juce::String &err)
+juce::File SmotherProcessor::exportWav(juce::String &err, WavExportKind kind, int singleLane)
 {
+    auto p = pattern();
+    if (kind == WavExportKind::SingleLane && (singleLane < 0 || singleLane >= p.numLanes))
+    {
+        err = "Invalid lane index";
+        return {};
+    }
     const double sr = sampleRate > 1000 ? sampleRate : 48000.0;
     juce::AudioBuffer<float> b;
-    renderPattern(b, sr, tempo(), 1);
+    renderPatternFiltered(b, sr, tempo(), 1, kind, singleLane, true);
     if (b.getMagnitude(0, b.getNumSamples()) <= 0.0f)
     {
-        err = "The pattern is silent";
+        if (kind == WavExportKind::KicksSnaresClaps)
+            err = "No kick/snare/clap audio in pattern";
+        else if (kind == WavExportKind::Tops)
+            err = "No tops audio in pattern";
+        else if (kind == WavExportKind::SingleLane)
+            err = "Lane " + laneExportTag(p, singleLane) + " is silent";
+        else
+            err = "The pattern is silent";
         return {};
     }
     const auto dir = exportFolder();
@@ -631,7 +773,14 @@ juce::File SmotherProcessor::exportWav(juce::String &err)
         err = "Can't create " + dir.getFullPathName();
         return {};
     }
-    const auto f = dir.getChildFile(safeName("SMOTHER pattern") + ".wav");
+    juce::String suffix = "Full";
+    if (kind == WavExportKind::KicksSnaresClaps)
+        suffix = "KicksSnaresClaps";
+    else if (kind == WavExportKind::Tops)
+        suffix = "Tops";
+    else if (kind == WavExportKind::SingleLane)
+        suffix = laneExportTag(p, singleLane);
+    const auto f = dir.getChildFile(safeName("SMOTHER_" + currentPresetTag() + "_" + suffix) + ".wav");
     f.deleteFile();
     std::unique_ptr<juce::OutputStream> os(f.createOutputStream());
     if (os == nullptr)
