@@ -15,7 +15,6 @@ public:
     void releaseResources() override {}
     bool isBusesLayoutSupported (const BusesLayout&) const override;
     void processBlock (juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
-    // host bypass: a real parameter with a short, latency-matched crossfade (no click, no timing jump)
     void processBlockBypassed (juce::AudioBuffer<float>& b, juce::MidiBuffer& m) override { processBlock (b, m); }
     juce::AudioProcessorParameter* getBypassParameter() const override { return bypassParam; }
 
@@ -25,7 +24,6 @@ public:
     const juce::String getName() const override { return "CMPLXTY Glitch Crusher"; }
     bool acceptsMidi() const override { return false; }
     bool producesMidi() const override { return false; }
-    // a held stutter slice can repeat for one more slice after the input stops (+ filter ring): report that, at least 0.25 s
     double getTailLengthSeconds() const override
     {
         static const int div[4] = { 4, 8, 16, 32 };
@@ -42,12 +40,19 @@ public:
     void getStateInformation (juce::MemoryBlock&) override;
     void setStateInformation (const void*, int) override;
 
+    // Live UI telemetry
+    gc::MeterSnapshot getMeters() const noexcept { return engine.getMeters(); }
+    const std::array<float, gc::kScopeSize>& getScopeDry() const noexcept { return engine.scopeDry; }
+    const std::array<float, gc::kScopeSize>& getScopeOut() const noexcept { return engine.scopeOut; }
+    int getScopePos() const noexcept { return engine.scopePos; }
+    int getEngineLatency() const noexcept { return engine.getLatencySamples(); }
+
     juce::AudioProcessorValueTreeState apvts;
     static juce::AudioProcessorValueTreeState::ParameterLayout createLayout();
     pk::PresetManager presets { apvts, nullptr, "CMPLXTY Glitch Crusher", gc::upd::dataDir(), GC_VERSION_STRING };
 
     // editor window size (resizable, fixed aspect), kept with the session
-    std::atomic<int> uiWidth { 720 }, uiHeight { 384 };
+    std::atomic<int> uiWidth { 960 }, uiHeight { 560 };
 
 private:
     std::atomic<double> lastBpm { 120.0 };
@@ -56,7 +61,8 @@ private:
     std::atomic<float>* pProb; std::atomic<float>* pRate; std::atomic<float>* pRev;
     std::atomic<float>* pFType; std::atomic<float>* pCut; std::atomic<float>* pRes;
     std::atomic<float>* pMix; std::atomic<float>* pOut;
-    std::atomic<float>* pCrushOn; std::atomic<float>* pGlitchOn; std::atomic<float>* pFilterOn, *pOversample;
+    std::atomic<float>* pCrushOn; std::atomic<float>* pGlitchOn; std::atomic<float>* pFilterOn;
+    std::atomic<float>* pOversample; std::atomic<float>* pTpLimit;
     bool firstBlock = true;
 
     juce::AudioParameterBool* bypassParam = nullptr;

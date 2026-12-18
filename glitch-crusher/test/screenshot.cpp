@@ -71,7 +71,28 @@ int main (int argc, char** argv)
     auto set = [&] (const char* id, float v) { if (auto* p = proc.apvts.getParameter (id)) p->setValueNotifyingHost (p->convertTo0to1 (v)); };
     set ("bits", 7.0f); set ("downsample", 6.0f); set ("drive", 0.45f); set ("glitchProb", 0.35f);
     set ("cutoff", 2400.0f); set ("resonance", 0.4f); set ("mix", 0.85f); set ("filterOn", 1.0f);
-    if (mode.isEmpty() || mode == "presets") { proc.presets.loadFactory (3); set ("filterOn", 1.0f); }
+    if (mode.isEmpty() || mode == "presets")
+    {
+        proc.presets.loadFactory (3);
+        set ("filterOn", 1.0f);
+        set ("tpLimit", 1.0f);
+        // Prime live dual-trace scope and stereo IN/OUT/GR meters with a brief stereo bass/synth burst
+        proc.prepareToPlay (48000.0, 256);
+        juce::AudioBuffer<float> buf (2, 256);
+        juce::MidiBuffer mb;
+        for (int blk = 0; blk < 18; ++blk)
+        {
+            for (int i = 0; i < 256; ++i)
+            {
+                const double t = (double) (blk * 256 + i) / 48000.0;
+                const float s = (float) (0.72 * std::sin (2.0 * 3.14159265358979 * 165.0 * t)
+                                       + 0.24 * std::sin (2.0 * 3.14159265358979 * 330.0 * t + 0.4));
+                buf.setSample (0, i, s);
+                buf.setSample (1, i, s * 0.94f);
+            }
+            proc.processBlock (buf, mb);
+        }
+    }
     if (mode == "off") set ("glitchOn", 0.0f);
     if (mode == "params")
     {

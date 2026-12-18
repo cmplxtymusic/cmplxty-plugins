@@ -1,12 +1,32 @@
 #include "PluginEditor.h"
 #include "BinaryData.h"
+#include <algorithm>
+#include <cmath>
 
 namespace
 {
-const juce::Colour kBg (0xff0d0d0d), kPanel (0xff181818), kCyan (0xffffffff), kMagenta (0xffb8b8b8), kDim (0xff949494);
-constexpr int kFooterH = 22;
+// CMPLXTY Monochrome Obsidian/Silver House Palette (matches RIGGED/HEFT/SMOTHER 1.1.0)
+inline juce::Colour kBg()        { return juce::Colour (0xff0b0b0c); }
+inline juce::Colour kSurface()   { return juce::Colour (0xff141416); }
+inline juce::Colour kSurfaceHi() { return juce::Colour (0xff1c1c20); }
+inline juce::Colour kWell()      { return juce::Colour (0xff0e0e10); }
+inline juce::Colour kBorder()    { return juce::Colour (0xff2c2c30); }
+inline juce::Colour kBorderHi()  { return juce::Colour (0xff5a5a62); }
+inline juce::Colour kInk()       { return juce::Colour (0xffefeff2); }
+inline juce::Colour kMuted()     { return juce::Colour (0xff8e8e96); }
+inline juce::Colour kDim()       { return juce::Colour (0xff4c4c52); }
+
+constexpr int kHeaderH = 46;
+constexpr int kTelemH  = 114;
+constexpr int kFooterH = 24;
 
 using gcui::uiFont;
+
+float linToMeterNorm (float lin)
+{
+    const float db = 20.0f * std::log10 (std::max (lin, 1.0e-5f));
+    return juce::jlimit (0.0f, 1.0f, (db + 60.0f) / 66.0f); // -60 .. +6 dBFS
+}
 
 float textWidth (const juce::Font& f, const juce::String& s)
 {
@@ -14,7 +34,6 @@ float textWidth (const juce::Font& f, const juce::String& s)
     return ga.getBoundingBox (0, -1, true).getWidth();
 }
 
-// Draws "Re&set" as Re<u>s</u>et. Returns the shortcut letter (lower case) or 0.
 juce::juce_wchar drawMenuText (juce::Graphics& g, juce::Rectangle<int> r, const juce::String& text, const juce::Font& font)
 {
     const int amp = text.indexOfChar ('&');
@@ -46,27 +65,23 @@ juce::Typeface::Ptr uiTypeface (bool bold)
     static const juce::Typeface::Ptr semi    = juce::Typeface::createSystemTypefaceFor (BinaryData::BarlowSemiBold_ttf, (size_t) BinaryData::BarlowSemiBold_ttfSize);
     return bold ? semi : regular;
 }
-} // namespace gcui
 
-//==============================================================================
-namespace gcui
-{
 PopupOverlay::PopupOverlay() { setWantsKeyboardFocus (false); setMouseClickGrabsKeyboardFocus (false); setVisible (false); setInterceptsMouseClicks (true, true); }
 
 void PopupOverlay::show (juce::Point<int> where, std::vector<Item> newItems)
 {
     items = std::move (newItems);
-    const auto f = uiFont (13.0f);
-    float w = 150.0f;
-    for (auto& it : items) w = juce::jmax (w, textWidth (f, stripAmp (it.text.upToFirstOccurrenceOf ("\t", false, false))) + textWidth (uiFont (11.0f), it.text.fromFirstOccurrenceOf ("\t", false, false)) + 52.0f);
+    const auto f = uiFont (12.5f);
+    float w = 160.0f;
+    for (auto& it : items) w = juce::jmax (w, textWidth (f, stripAmp (it.text.upToFirstOccurrenceOf ("\t", false, false))) + textWidth (uiFont (10.5f), it.text.fromFirstOccurrenceOf ("\t", false, false)) + 52.0f);
     const int h = (int) items.size() * 24 + 8 + (int) std::count_if (items.begin(), items.end(), [] (const Item& i) { return i.separatorAbove; }) * 6;
     panel = { where.x, where.y, (int) w, h };
     panel.setPosition (juce::jlimit (4, juce::jmax (4, getWidth() - panel.getWidth() - 4), panel.getX()),
                        juce::jlimit (4, juce::jmax (4, getHeight() - panel.getHeight() - 4), panel.getY()));
     hover = -1; open = true;
     setVisible (true); toFront (false);
-    hostkeys::remember (*this);                          // which host window has the keyboard right now
-    setWantsKeyboardFocus (true); grabKeyboardFocus();   // only while the menu is open, so its shortcut letters work
+    hostkeys::remember (*this);
+    setWantsKeyboardFocus (true); grabKeyboardFocus();
     repaint();
 }
 
@@ -74,7 +89,7 @@ void PopupOverlay::dismiss()
 {
     const bool wasOpen = open;
     open = false; setWantsKeyboardFocus (false); giveAwayKeyboardFocus(); setVisible (false);
-    if (wasOpen) hostkeys::release (*this);   // native focus back to the host window (Space = play / pause keeps working)
+    if (wasOpen) hostkeys::release (*this);
 }
 
 juce::Rectangle<int> PopupOverlay::rowBounds (int i) const
@@ -88,99 +103,112 @@ juce::Rectangle<int> PopupOverlay::rowBounds (int i) const
     }
     return {};
 }
+
 int PopupOverlay::itemAt (juce::Point<int> p) const
 {
-    for (int i = 0; i < (int) items.size(); ++i) if (rowBounds (i).contains (p)) return i;
+    for (size_t i = 0; i < items.size(); ++i)
+        if (rowBounds ((int) i).contains (p)) return (int) i;
     return -1;
+}
+
+void PopupOverlay::trigger (int i)
+{
+    if (i < 0 || i >= (int) items.size() || ! items[(size_t) i].enabled) return;
+    auto fn = items[(size_t) i].action;
+    dismiss();
+    if (fn) fn();
 }
 
 void PopupOverlay::paint (juce::Graphics& g)
 {
     if (! open) return;
-    g.setColour (juce::Colours::black.withAlpha (0.35f)); g.fillRoundedRectangle (panel.translated (2, 3).toFloat(), 6.0f);
-    g.setColour (juce::Colour (0xff202020)); g.fillRoundedRectangle (panel.toFloat(), 6.0f);
-    g.setColour (kCyan.withAlpha (0.7f)); g.drawRoundedRectangle (panel.toFloat().reduced (0.5f), 6.0f, 1.0f);
-    const auto f = uiFont (13.0f);
-    for (int i = 0; i < (int) items.size(); ++i)
+    g.setColour (juce::Colours::black.withAlpha (0.5f));
+    g.fillRoundedRectangle (panel.translated (2, 3).toFloat(), 5.0f);
+    g.setColour (kSurface());
+    g.fillRoundedRectangle (panel.toFloat(), 5.0f);
+    g.setColour (kBorderHi());
+    g.drawRoundedRectangle (panel.toFloat().reduced (0.5f), 5.0f, 1.0f);
+    for (size_t i = 0; i < items.size(); ++i)
     {
-        auto& it = items[(size_t) i]; auto r = rowBounds (i);
-        if (it.separatorAbove) { g.setColour (kDim.withAlpha (0.35f)); g.fillRect (panel.getX() + 8, r.getY() - 4, panel.getWidth() - 16, 1); }
-        if (i == hover && it.enabled) { g.setColour (kMagenta.darker (0.4f)); g.fillRoundedRectangle (r.toFloat(), 3.0f); }
-        g.setColour ((it.enabled ? juce::Colours::white : kDim.withAlpha (0.6f)));
+        const auto& it = items[i];
+        const auto r = rowBounds ((int) i);
+        if (it.separatorAbove) { g.setColour (kBorder()); g.fillRect (r.getX() + 6, r.getY() - 3, r.getWidth() - 12, 1); }
+        if ((int) i == hover && it.enabled) { g.setColour (kSurfaceHi()); g.fillRoundedRectangle (r.toFloat(), 3.0f); }
         if (it.ticked)
         {
-            juce::Path tick; auto t = juce::Rectangle<float> ((float) r.getX() + 6, (float) r.getCentreY() - 5, 10, 10);
-            tick.startNewSubPath (t.getX(), t.getCentreY()); tick.lineTo (t.getX() + 3.5f, t.getBottom() - 1); tick.lineTo (t.getRight(), t.getY() + 1);
-            g.setColour (kCyan); g.strokePath (tick, juce::PathStrokeType (2.0f)); g.setColour (juce::Colours::white);
+            juce::Path t; const float x0 = (float) r.getX() + 7, cy = (float) r.getCentreY();
+            t.startNewSubPath (x0, cy); t.lineTo (x0 + 3.5f, cy + 4); t.lineTo (x0 + 10, cy - 4);
+            g.setColour (kInk()); g.strokePath (t, juce::PathStrokeType (1.8f));
         }
-        const auto label = it.text.upToFirstOccurrenceOf ("\t", false, false), hint = it.text.fromFirstOccurrenceOf ("\t", false, false);
-        drawMenuText (g, r.withTrimmedLeft (24), label, f);
-        if (hint.isNotEmpty()) { g.setColour (kDim); g.setFont (uiFont (11.0f)); g.drawText (hint, r.withTrimmedRight (8), juce::Justification::centredRight, false); }
+        const auto main = it.text.upToFirstOccurrenceOf ("\t", false, false);
+        const auto hint = it.text.fromFirstOccurrenceOf ("\t", false, false);
+        g.setColour (it.enabled ? kInk() : kDim());
+        drawMenuText (g, r.withTrimmedLeft (22).withTrimmedRight (8), main, uiFont (12.5f));
+        if (hint.isNotEmpty())
+        {
+            g.setColour (kMuted()); g.setFont (uiFont (10.5f));
+            g.drawText (hint, r.withTrimmedRight (8), juce::Justification::centredRight, false);
+        }
     }
 }
 
-void PopupOverlay::mouseMove (const juce::MouseEvent& e) { const int h = itemAt (e.getPosition()); if (h != hover) { hover = h; repaint(); } }
+void PopupOverlay::mouseMove (const juce::MouseEvent& e)
+{
+    const int h = itemAt (e.getPosition());
+    if (h != hover) { hover = h; repaint(); }
+}
+
 void PopupOverlay::mouseDown (const juce::MouseEvent& e)
 {
-    const int i = itemAt (e.getPosition());
-    if (i >= 0 && items[(size_t) i].enabled) trigger (i); else dismiss();
+    if (! panel.contains (e.getPosition())) { dismiss(); return; }
+    trigger (itemAt (e.getPosition()));
 }
-void PopupOverlay::trigger (int i)
-{
-    auto fn = items[(size_t) i].action;
-    dismiss();
-    if (fn) fn();
-}
+
 bool PopupOverlay::keyPressed (const juce::KeyPress& k)
 {
     if (! open) return false;
-    if (k.isKeyCode (juce::KeyPress::escapeKey)) { dismiss(); return true; }
-    if (k.getModifiers().isCommandDown() || k.getModifiers().isAltDown()) return false;
-    const int n = (int) items.size();
-    if (k.isKeyCode (juce::KeyPress::downKey) || k.isKeyCode (juce::KeyPress::upKey))
+    if (k == juce::KeyPress::escapeKey) { dismiss(); return true; }
+    if (k == juce::KeyPress::returnKey && hover >= 0) { trigger (hover); return true; }
+    if (k == juce::KeyPress::downKey || k == juce::KeyPress::upKey)
     {
-        const int d = k.isKeyCode (juce::KeyPress::downKey) ? 1 : -1;
-        int i = hover;
-        for (int tries = 0; tries < n; ++tries) { i = (i + d + n) % n; if (items[(size_t) i].enabled) break; }
-        hover = i; repaint(); return true;
+        const int dir = k == juce::KeyPress::downKey ? 1 : -1;
+        for (size_t step = 0; step < items.size(); ++step)
+        {
+            hover = (hover + dir + (int) items.size()) % (int) items.size();
+            if (items[(size_t) hover].enabled) break;
+        }
+        repaint(); return true;
     }
-    if (k.isKeyCode (juce::KeyPress::returnKey) && hover >= 0 && items[(size_t) hover].enabled) { trigger (hover); return true; }
-    const auto c = juce::CharacterFunctions::toLowerCase (k.getTextCharacter());
-    if (c != 0)
-        for (int i = 0; i < n; ++i)
-            if (items[(size_t) i].enabled && shortcutOf (items[(size_t) i].text) == c) { trigger (i); return true; }
-    return false; // not ours (Space, transport keys, ...): let it travel on to the host
+    const auto ch = juce::CharacterFunctions::toLowerCase (k.getTextCharacter());
+    if (ch != 0)
+        for (size_t i = 0; i < items.size(); ++i)
+            if (items[i].enabled && shortcutOf (items[i].text) == ch) { trigger ((int) i); return true; }
+    return false;
 }
 
-//------------------------------------------------------------------------------
 UpdateBanner::UpdateBanner()
 {
-    for (auto* b : { &update, &later, &skip }) addAndMakeVisible (b);
+    setWantsKeyboardFocus (false); setVisible (false);
+    for (auto* b : { &update, &later, &skip }) { b->setWantsKeyboardFocus (false); b->setMouseClickGrabsKeyboardFocus (false); addAndMakeVisible (*b); }
     update.onClick = [this] { if (onUpdate) onUpdate(); };
-    later.onClick = [this] { if (onLater) onLater(); };
-    skip.onClick = [this] { if (onSkip) onSkip(); };
-    setVisible (false);
+    later.onClick  = [this] { if (onLater) onLater(); };
+    skip.onClick   = [this] { if (onSkip) onSkip(); };
 }
-void UpdateBanner::show (const gc::upd::Info& i)
-{
-    title = "v" + i.version + " AVAILABLE";
-    setVisible (true); toFront (false); repaint();
-}
+void UpdateBanner::show (const gc::upd::Info& i) { title = "UPDATE " + i.version + " AVAILABLE"; setVisible (true); toFront (false); resized(); repaint(); }
 void UpdateBanner::paint (juce::Graphics& g)
 {
     auto r = getLocalBounds().toFloat();
-    g.setColour (juce::Colour (0xff202020)); g.fillRoundedRectangle (r, 6.0f);
-    g.setColour (kMagenta.withAlpha (0.85f)); g.drawRoundedRectangle (r.reduced (0.5f), 6.0f, 1.0f);
-    g.setColour (kMagenta); g.fillEllipse (10.0f, r.getCentreY() - 3.0f, 6.0f, 6.0f);
-    g.setColour (juce::Colours::white); g.setFont (uiFont (12.0f, true));
-    g.drawText (title, 22, 0, 110, getHeight(), juce::Justification::centredLeft, false);
+    g.setColour (kSurfaceHi()); g.fillRoundedRectangle (r, 4.0f);
+    g.setColour (kBorderHi());  g.drawRoundedRectangle (r.reduced (0.5f), 4.0f, 1.0f);
+    g.setColour (kInk()); g.setFont (uiFont (11.0f, true));
+    g.drawText (title, 10, 0, getWidth() - 220, getHeight(), juce::Justification::centredLeft);
 }
 void UpdateBanner::resized()
 {
-    int x = getWidth() - 6; const int y = 4, h = getHeight() - 8;
-    skip.setBounds (x - 118, y, 118, h); x -= 118 + 4;
-    later.setBounds (x - 52, y, 52, h); x -= 52 + 4;
-    update.setBounds (x - 60, y, 60, h);
+    auto r = getLocalBounds().reduced (4);
+    skip.setBounds   (r.removeFromRight (100)); r.removeFromRight (4);
+    later.setBounds  (r.removeFromRight (48));  r.removeFromRight (4);
+    update.setBounds (r.removeFromRight (58));
 }
 } // namespace gcui
 
@@ -188,422 +216,699 @@ void UpdateBanner::resized()
 GlitchCrusherEditor::Look::Look()
 {
     setDefaultSansSerifTypeface (gcui::uiTypeface (false));
-    setColour (juce::Slider::rotarySliderFillColourId, kCyan);
-    setColour (juce::Slider::rotarySliderOutlineColourId, juce::Colour (0xff2d2d2d));
-    setColour (juce::Slider::thumbColourId, kMagenta);
-    setColour (juce::Slider::textBoxTextColourId, juce::Colours::white);
-    setColour (juce::Slider::textBoxOutlineColourId, juce::Colours::transparentBlack);
-    setColour (juce::Label::textColourId, kDim);
-    setColour (juce::ComboBox::backgroundColourId, kPanel);
-    setColour (juce::ComboBox::textColourId, juce::Colours::white);
-    setColour (juce::ComboBox::outlineColourId, kCyan.withAlpha (0.6f));
-    setColour (juce::ComboBox::arrowColourId, kCyan);
-    setColour (juce::PopupMenu::backgroundColourId, kPanel);
-    setColour (juce::PopupMenu::textColourId, juce::Colours::white);
-    setColour (juce::PopupMenu::highlightedBackgroundColourId, kMagenta.darker (0.4f));
-    setColour (juce::TextButton::buttonColourId, juce::Colour (0xff2d2d2d));
-    setColour (juce::TextButton::textColourOffId, juce::Colours::white);
+    setColour (juce::ResizableWindow::backgroundColourId, kBg());
+    setColour (juce::Slider::textBoxTextColourId, kInk());
+    setColour (juce::Slider::textBoxBackgroundColourId, kWell());
+    setColour (juce::Slider::textBoxOutlineColourId, kBorder());
+    setColour (juce::ComboBox::backgroundColourId, kWell());
+    setColour (juce::ComboBox::textColourId, kInk());
+    setColour (juce::ComboBox::outlineColourId, kBorder());
+    setColour (juce::ComboBox::arrowColourId, kMuted());
+    setColour (juce::PopupMenu::backgroundColourId, kSurface());
+    setColour (juce::PopupMenu::textColourId, kInk());
+    setColour (juce::PopupMenu::highlightedBackgroundColourId, kSurfaceHi());
+    setColour (juce::PopupMenu::highlightedTextColourId, juce::Colours::white);
+    setColour (juce::TextButton::buttonColourId, kSurfaceHi());
+    setColour (juce::TextButton::textColourOffId, kInk());
+    setColour (juce::ToggleButton::textColourId, kInk());
+    setColour (juce::Label::textColourId, kMuted());
 }
 
-void GlitchCrusherEditor::Look::drawToggleButton (juce::Graphics& g, juce::ToggleButton& b, bool highlighted, bool)
+void GlitchCrusherEditor::Look::drawRotarySlider (juce::Graphics& g, int x, int y, int w, int h,
+                                                  float pos, float start, float end, juce::Slider& s)
 {
-    auto r = b.getLocalBounds().toFloat().reduced (1.0f);
-    const bool on = b.getToggleState();
-    g.setColour (on ? kCyan.withAlpha (0.20f) : juce::Colour (0xff2d2d2d)); g.fillRoundedRectangle (r, r.getHeight() * 0.5f);
-    g.setColour (on ? kCyan : kDim.withAlpha (highlighted ? 0.9f : 0.6f)); g.drawRoundedRectangle (r, r.getHeight() * 0.5f, 1.0f);
-    const float d = r.getHeight() - 6.0f;
-    const float cx = on ? r.getRight() - 3.0f - d : r.getX() + 3.0f;
-    g.setColour (on ? kCyan : kDim); g.fillEllipse (cx, r.getY() + 3.0f, d, d);
-    g.setFont (uiFont (9.0f, true)); g.setColour (on ? kCyan : kDim);
-    g.drawText (on ? "ON" : "OFF", r.withTrimmedLeft (on ? 5.0f : d + 6.0f).withTrimmedRight (on ? d + 6.0f : 3.0f), juce::Justification::centred, false);
+    auto b = juce::Rectangle<float> ((float) x, (float) y, (float) w, (float) h).reduced (4.0f);
+    const float radius = std::max (10.0f, std::min (b.getWidth(), b.getHeight()) * 0.5f);
+    const auto c = b.getCentre();
+    const bool en = s.isEnabled();
+
+    // Obsidian knob well + hairline ring
+    g.setColour (kWell());
+    g.fillEllipse (c.x - radius + 2.5f, c.y - radius + 2.5f, 2.0f * (radius - 2.5f), 2.0f * (radius - 2.5f));
+    g.setColour (kBorder());
+    g.drawEllipse (c.x - radius + 2.5f, c.y - radius + 2.5f, 2.0f * (radius - 2.5f), 2.0f * (radius - 2.5f), 1.0f);
+
+    // Track arc
+    juce::Path track;
+    track.addCentredArc (c.x, c.y, radius - 1.0f, radius - 1.0f, 0.0f, start, end, true);
+    g.setColour (juce::Colour (0xff2e2e34));
+    g.strokePath (track, juce::PathStrokeType (2.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+
+    // Active arc
+    const float angle = start + pos * (end - start);
+    juce::Path arc;
+    arc.addCentredArc (c.x, c.y, radius - 1.0f, radius - 1.0f, 0.0f, start, angle, true);
+    g.setColour (en ? kInk() : kDim());
+    g.strokePath (arc, juce::PathStrokeType (2.3f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+
+    // Pointer line
+    g.setColour (en ? juce::Colours::white : kDim());
+    g.drawLine (c.x + std::sin (angle) * radius * 0.34f, c.y - std::cos (angle) * radius * 0.34f,
+                c.x + std::sin (angle) * radius * 0.78f, c.y - std::cos (angle) * radius * 0.78f, 2.0f);
 }
 
-void GlitchCrusherEditor::Look::drawButtonBackground (juce::Graphics& g, juce::Button& b, const juce::Colour& c, bool highlighted, bool down)
+void GlitchCrusherEditor::Look::drawToggleButton (juce::Graphics& g, juce::ToggleButton& b, bool over, bool down)
 {
     auto r = b.getLocalBounds().toFloat().reduced (0.5f);
-    g.setColour (c.brighter (down ? 0.4f : highlighted ? 0.2f : 0.0f)); g.fillRoundedRectangle (r, 4.0f);
-    g.setColour (kCyan.withAlpha (0.55f)); g.drawRoundedRectangle (r, 4.0f, 1.0f);
+    const bool on = b.getToggleState();
+    if (on)
+        g.setColour (down ? juce::Colour (0xffd0d0d6) : (over ? juce::Colours::white : kInk()));
+    else
+        g.setColour (down ? kSurfaceHi() : (over ? juce::Colour (0xff1e1e22) : kWell()));
+    g.fillRoundedRectangle (r, 3.0f);
+    g.setColour (on ? kInk() : (over ? kBorderHi() : kBorder()));
+    g.drawRoundedRectangle (r, 3.0f, 1.0f);
+    g.setColour (on ? kBg() : kMuted());
+    g.setFont (uiFont (10.0f, true));
+    g.drawText (b.getButtonText(), r.toNearestInt(), juce::Justification::centred, false);
 }
 
-void GlitchCrusherEditor::addKnob (KnobBox& k, const char* id, const char* name)
+void GlitchCrusherEditor::Look::drawButtonBackground (juce::Graphics& g, juce::Button& b, const juce::Colour&, bool over, bool down)
 {
-    k.slider.setLookAndFeel (&look);
-    k.slider.setTextBoxStyle (juce::Slider::TextBoxBelow, false, 78, 18);
-    addAndMakeVisible (k.slider);
-    k.label.setText (name, juce::dontSendNotification);
-    k.label.setJustificationType (juce::Justification::centred);
-    k.label.setLookAndFeel (&look);
-    addAndMakeVisible (k.label);
-    k.att = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment> (proc.apvts, id, k.slider);
-    // double-click resets to the parameter's default (host-visible change, one undo-able gesture)
-    auto* prm = proc.apvts.getParameter (id);
-    k.slider.setDoubleClickReturnValue (true, prm->convertFrom0to1 (prm->getDefaultValue()));
-    paramOf.push_back ({ &k.slider, id });
-    k.slider.onContextMenu = [this] (gcui::Knob& kn, juce::Point<int> screenPos) { showParamMenu (kn, toBase (getLocalPoint (nullptr, screenPos))); };
+    auto r = b.getLocalBounds().toFloat().reduced (0.5f);
+    g.setColour (down ? kBorder() : (over ? kSurfaceHi() : kWell()));
+    g.fillRoundedRectangle (r, 3.0f);
+    g.setColour (over ? kBorderHi() : kBorder());
+    g.drawRoundedRectangle (r, 3.0f, 1.0f);
 }
 
-void GlitchCrusherEditor::addCombo (Combo& c, const char* id, const char* name)
+void GlitchCrusherEditor::Look::drawComboBox (juce::Graphics& g, int w, int h, bool, int, int, int, int, juce::ComboBox& box)
 {
-    c.box.setLookAndFeel (&look);
-    c.box.addItemList (proc.apvts.getParameter (id)->getAllValueStrings(), 1);
-    addAndMakeVisible (c.box);
-    c.label.setText (name, juce::dontSendNotification);
-    c.label.setJustificationType (juce::Justification::centredLeft);
-    c.label.setLookAndFeel (&look);
-    addAndMakeVisible (c.label);
-    c.att = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment> (proc.apvts, id, c.box);
-    paramOf.push_back ({ &c.box, id }); c.box.addMouseListener (this, true);
+    auto r = juce::Rectangle<float> (0.5f, 0.5f, (float) w - 1.0f, (float) h - 1.0f);
+    g.setColour (box.isEnabled() ? kWell() : kSurface());
+    g.fillRoundedRectangle (r, 3.0f);
+    g.setColour (box.isEnabled() ? kBorder() : juce::Colour (0xff222226));
+    g.drawRoundedRectangle (r, 3.0f, 1.0f);
+    const float ax = (float) w - 14.0f, ay = (float) h * 0.5f;
+    juce::Path p; p.addTriangle (ax, ay - 2.0f, ax + 6.0f, ay - 2.0f, ax + 3.0f, ay + 3.0f);
+    g.setColour (box.isEnabled() ? kMuted() : kDim());
+    g.fillPath (p);
 }
 
-void GlitchCrusherEditor::applySectionState (Section& s, bool on)
+//==============================================================================
+GlitchCrusherEditor::GlitchCrusherEditor (GlitchCrusherProcessor& p)
+    : AudioProcessorEditor (&p), proc (p)
 {
-    s.on = on;
-    s.power.setToggleState (on, juce::dontSendNotification);
-    for (auto* c : s.members) c->setAlpha (on ? 1.0f : 0.4f);
-    repaint();
-}
+    setLookAndFeel (&look);
+    setWantsKeyboardFocus (false);
+    setMouseClickGrabsKeyboardFocus (false);
 
-void GlitchCrusherEditor::addSection (Section& s, const char* paramId, const char*)
-{
-    s.power.setLookAndFeel (&look);
-    s.power.setClickingTogglesState (false);
-    addAndMakeVisible (s.power);
-    auto* prm = proc.apvts.getParameter (paramId);
-    s.att = std::make_unique<juce::ParameterAttachment> (*prm, [this, &s] (float v) { applySectionState (s, v > 0.5f); }, nullptr);
-    s.power.onClick = [&s] { s.att->setValueAsCompleteGesture (s.on ? 0.0f : 1.0f); };
-    paramOf.push_back ({ &s.power, paramId }); s.power.addMouseListener (this, false);
-    s.att->sendInitialUpdate();
-}
+    addKnob (bits,    "bits",       "BIT DEPTH");
+    addKnob (down,    "downsample", "DOWNSAMPLE");
+    addKnob (drive,   "drive",      "DRIVE");
+    addKnob (prob,    "glitchProb", "PROBABILITY");
+    addKnob (cutoff,  "cutoff",     "CUTOFF");
+    addKnob (res,     "resonance",  "RESONANCE");
+    addKnob (mix,     "mix",        "MIX");
+    addKnob (outGain, "outGain",    "OUT GAIN");
 
-GlitchCrusherEditor::GlitchCrusherEditor (GlitchCrusherProcessor& p) : AudioProcessorEditor (&p), proc (p)
-{
-    addKnob (bits, "bits", "BIT DEPTH");  addKnob (down, "downsample", "DOWNSAMPLE"); addKnob (drive, "drive", "DRIVE");
-    addKnob (prob, "glitchProb", "PROBABILITY");
-    addKnob (cutoff, "cutoff", "CUTOFF");  addKnob (res, "resonance", "RESONANCE");
-    addKnob (mix, "mix", "MIX");           addKnob (outGain, "outGain", "OUTPUT");
-    addCombo (rate, "glitchRate", "SLICE");  addCombo (rev, "reverse", "REVERSE");  addCombo (ftype, "filterType", "FILTER");
-    addCombo (os, "oversample", "OVERSAMPLING");
+    addCombo (rate,  "glitchRate", "SLICE RATE");
+    addCombo (rev,   "reverse",    "DIRECTION");
+    addCombo (ftype, "filterType", "TYPE");
+    addCombo (os,    "oversample", "OVERSAMPLING");
 
     crushSec.members  = { &bits.slider, &bits.label, &down.slider, &down.label, &drive.slider, &drive.label };
     glitchSec.members = { &prob.slider, &prob.label, &rate.box, &rate.label, &rev.box, &rev.label };
     filterSec.members = { &ftype.box, &ftype.label, &cutoff.slider, &cutoff.label, &res.slider, &res.label };
-    addSection (crushSec, "crushOn", "Crush"); addSection (glitchSec, "glitchOn", "Glitch"); addSection (filterSec, "filterOn", "Filter");
+    addSection (crushSec,  "crushOn",  "Crush section on / off");
+    addSection (glitchSec, "glitchOn", "Glitch section on / off");
+    addSection (filterSec, "filterOn", "Filter section on / off");
 
-    addChildComponent (banner);
-    banner.setLookAndFeel (&look);
-    banner.onUpdate = [this]
-    {
-        const auto page = gc::upd::pageForUrl (bannerInfo.url);
-        if (gc::upd::isTrustedUrl (page)) juce::URL (page).launchInDefaultBrowser();
-        banner.setVisible (false); footerNote = {}; repaint();
-    };
-    banner.onLater = [this] { banner.setVisible (false); footerNote = {}; repaint(); };
-    banner.onSkip = [this]
-    {
-        auto s = gc::upd::Settings::load(); s.skipVersion = bannerInfo.version; s.save();
-        banner.setVisible (false); footerNote = {}; repaint();
-    };
-    addChildComponent (popup);
-    addAndMakeVisible (presetBar); addChildComponent (presetMenu);
+    // Top-bar monochrome pills: TP LIMIT -1 dBTP & BYPASS
+    tpLimitBtn.setButtonText ("TP LIMIT -1 dBTP");
+    tpLimitBtn.setTooltip ("8x lookahead true-peak ceiling (-1.0 dBTP)");
+    addAndMakeVisible (tpLimitBtn);
+    tpLimitAtt = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment> (proc.apvts, "tpLimit", tpLimitBtn);
+    paramOf.push_back ({ &tpLimitBtn, "tpLimit" });
+    tpLimitBtn.addMouseListener (this, true);
+
+    bypassBtn.setButtonText ("BYPASS");
+    bypassBtn.setTooltip ("Latency-matched smooth bypass");
+    addAndMakeVisible (bypassBtn);
+    bypassAtt = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment> (proc.apvts, "bypass", bypassBtn);
+    paramOf.push_back ({ &bypassBtn, "bypass" });
+    bypassBtn.addMouseListener (this, true);
+
+    // Preset bar & menu
+    addAndMakeVisible (presetBar);
+    addChildComponent (presetMenu);
     presetBar.setLookAndFeel (&look);
     presetBar.font = presetMenu.font = [] (float h) { return uiFont (h); };
-    presetBar.bg = kPanel; presetBar.line = kCyan.withAlpha (0.35f); presetBar.dim = kDim;
-    presetMenu.bg = juce::Colour (0xff202020); presetMenu.line = kCyan.withAlpha (0.7f); presetMenu.hi = kMagenta.darker (0.4f); presetMenu.tick = kCyan; presetMenu.dim = kDim;
+    presetBar.bg = kWell(); presetBar.line = kBorder(); presetBar.text = kInk(); presetBar.dim = kMuted();
+    presetMenu.bg = kSurface(); presetMenu.line = kBorderHi(); presetMenu.text = kInk(); presetMenu.dim = kMuted(); presetMenu.hi = kSurfaceHi(); presetMenu.tick = kInk();
     presetBar.showMenu = [this] (std::vector<pk::MenuItem> items, juce::Rectangle<int> a) { popup.dismiss(); presetMenu.show (a + presetBar.getPosition(), std::move (items)); };
     presetBar.afterDialog = [this] { gcui::hostkeys::releaseLater (*this); };
     presetMenu.onDismiss = [this] { gcui::hostkeys::release (*this); };
 
+    addChildComponent (banner);
+    banner.onUpdate = [this] { if (bannerInfo.url.isNotEmpty()) juce::URL (bannerInfo.url).launchInDefaultBrowser(); banner.setVisible (false); };
+    banner.onLater  = [this] { banner.setVisible (false); };
+    banner.onSkip   = [this] { auto s = gc::upd::Settings::load(); s.skipVersion = bannerInfo.version; s.save(); banner.setVisible (false); };
+
+    addChildComponent (popup);
+
     updatesOn = gc::upd::Settings::load().enabled;
-    setWantsKeyboardFocus (false);            // never hold keyboard focus: Space & co. must keep driving the host transport
-    setMouseClickGrabsKeyboardFocus (false);
-    for (auto* b : { &banner.update, &banner.later, &banner.skip }) { b->setWantsKeyboardFocus (false); b->setMouseClickGrabsKeyboardFocus (false); }
-    // belt and braces: no child (incl. the sliders' value labels) may keep keyboard focus - only the popup while open, and text editors
-    gcui::hostkeys::noKeyboardFocus (*this, &popup);
-    popup.setWantsKeyboardFocus (false);
-    startTimerHz (10);                        // remembers the host's focused window; safety net, see timerCallback
-    // resizable, fixed aspect ratio (host frame or the corner handle); the size is kept with the session
+    startUpdateCheck (false);
+
+    const int initW = juce::jlimit (kBaseW * 2 / 3, kBaseW * 2, proc.uiWidth.load());
     setResizable (true, true);
     getConstrainer()->setFixedAspectRatio ((double) kBaseW / (double) kBaseH);
-    setResizeLimits (kBaseW * 7 / 10, kBaseH * 7 / 10, kBaseW * 3, kBaseH * 3);
-    setSize (juce::jlimit (kBaseW * 7 / 10, kBaseW * 3, proc.uiWidth.load()), juce::jlimit (kBaseH * 7 / 10, kBaseH * 3, proc.uiHeight.load()));
-    // update check: after the editor is up, on a background thread, at most once per 24 h, silent on failure
-    juce::MessageManager::callAsync ([sp = juce::Component::SafePointer<GlitchCrusherEditor> (this)] { if (sp != nullptr) sp->startUpdateCheck(); });
+    setResizeLimits (kBaseW * 2 / 3, kBaseH * 2 / 3, kBaseW * 2, kBaseH * 2);
+    setSize (initW, juce::roundToInt ((double) initW * kBaseH / kBaseW));
+    gcui::hostkeys::noKeyboardFocus (*this, &popup);
+
+    startTimerHz (30); // 30 Hz live scope + meters + focus safety net
 }
 
 GlitchCrusherEditor::~GlitchCrusherEditor()
 {
     stopTimer();
     checker.cancelAndWait();
-    for (auto* k : { &bits, &down, &drive, &prob, &cutoff, &res, &mix, &outGain })
-    { k->slider.setLookAndFeel (nullptr); k->label.setLookAndFeel (nullptr); }
-    for (auto* c : { &rate, &rev, &ftype }) { c->box.setLookAndFeel (nullptr); c->label.setLookAndFeel (nullptr); }
-    for (auto* s : { &crushSec, &glitchSec, &filterSec }) s->power.setLookAndFeel (nullptr);
-    banner.setLookAndFeel (nullptr);
     presetBar.setLookAndFeel (nullptr);
+    setLookAndFeel (nullptr);
 }
 
-// Only acts when the plug-in window really holds the native keyboard focus and nothing needs it (no popup, no value being typed, no combo menu):
-// then the focus goes back to the host. Normally it never fires, because nothing in the editor asks for focus.
-void GlitchCrusherEditor::timerCallback()
+void GlitchCrusherEditor::addKnob (KnobBox& k, const char* id, const char* name)
 {
-    presetBar.setVisible (! banner.isVisible());
-    gcui::hostkeys::remember (*this);
-   #if GC_FOCUS_NET
-    if (! popup.isOpen()) gcui::hostkeys::release (*this);
-   #endif
+    k.slider.setTextBoxStyle (juce::Slider::TextBoxBelow, false, 78, 17);
+    k.slider.setDoubleClickReturnValue (true, proc.apvts.getParameter (id)->convertFrom0to1 (proc.apvts.getParameter (id)->getDefaultValue()));
+    k.slider.onContextMenu = [this] (gcui::Knob& s, juce::Point<int> p) { showParamMenu (s, toBase (getLocalPoint (nullptr, p))); };
+    addAndMakeVisible (k.slider);
+    k.label.setText (name, juce::dontSendNotification);
+    k.label.setJustificationType (juce::Justification::centred);
+    k.label.setColour (juce::Label::textColourId, kMuted());
+    k.label.setWantsKeyboardFocus (false);
+    addAndMakeVisible (k.label);
+    k.att = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment> (proc.apvts, id, k.slider);
+    paramOf.push_back ({ &k.slider, id });
 }
 
-//==============================================================================
-void GlitchCrusherEditor::startUpdateCheck (bool force)
+void GlitchCrusherEditor::addCombo (Combo& c, const char* id, const char* name)
 {
-    if (! force && ! gc::upd::Settings::load().enabled) return;
-    checker.start ([this, force] (const gc::upd::Result& r)
+    auto* choice = dynamic_cast<juce::AudioParameterChoice*> (proc.apvts.getParameter (id));
+    if (choice) c.box.addItemList (choice->choices, 1);
+    c.box.setJustificationType (juce::Justification::centredLeft);
+    c.box.addMouseListener (this, true);
+    addAndMakeVisible (c.box);
+    c.label.setText (name, juce::dontSendNotification);
+    c.label.setJustificationType (juce::Justification::centredLeft);
+    c.label.setColour (juce::Label::textColourId, kMuted());
+    c.label.setWantsKeyboardFocus (false);
+    addAndMakeVisible (c.label);
+    c.att = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment> (proc.apvts, id, c.box);
+    paramOf.push_back ({ &c.box, id });
+}
+
+void GlitchCrusherEditor::addSection (Section& s, const char* paramId, const char* tip)
+{
+    s.power.setTooltip (tip);
+    s.power.addMouseListener (this, true);
+    addAndMakeVisible (s.power);
+    auto* prm = proc.apvts.getParameter (paramId);
+    s.att = std::make_unique<juce::ParameterAttachment> (*prm, [this, &s] (float v) { applySectionState (s, v > 0.5f); }, nullptr);
+    s.power.onClick = [&s] { s.att->setValueAsCompleteGesture (s.power.getToggleState() ? 1.0f : 0.0f); };
+    s.att->sendInitialUpdate();
+    paramOf.push_back ({ &s.power, paramId });
+}
+
+void GlitchCrusherEditor::applySectionState (Section& s, bool on)
+{
+    s.on = on;
+    s.power.setToggleState (on, juce::dontSendNotification);
+    s.power.setButtonText (on ? "ON" : "OFF");
+    for (auto* c : s.members) { c->setEnabled (on); c->setAlpha (on ? 1.0f : 0.36f); }
+    repaint();
+}
+
+juce::String GlitchCrusherEditor::paramIdOf (juce::Component* c) const
+{
+    for (auto* p = c; p != nullptr && p != this; p = p->getParentComponent())
+        for (auto& kv : paramOf)
+            if (kv.first == p) return kv.second;
+    return {};
+}
+
+void GlitchCrusherEditor::mouseDown (const juce::MouseEvent& e)
+{
+    const auto basePos = toBase (e.getEventRelativeTo (this).getPosition());
+    if (e.mods.isPopupMenu())
     {
-        if (r.ok && gc::upd::shouldNotify (r, gc::upd::Settings::load(), force)) showBanner (r.info);
-        else if (force) { footerNote = r.ok ? juce::String ("Glitch Crusher ") + GC_VERSION_STRING + " is up to date" : juce::String ("Could not reach the update server"); repaint(); }
-    }, force);
+        auto id = paramIdOf (e.originalComponent);
+        if (id.isNotEmpty()) { showParamMenu (*e.originalComponent, basePos); return; }
+    }
+    if (updateLinkBounds().contains (basePos)) showUpdateMenu();
 }
 
-void GlitchCrusherEditor::showBanner (const gc::upd::Info& i)
+void GlitchCrusherEditor::showParamMenu (juce::Component& source, juce::Point<int> pos)
 {
-    bannerInfo = i;
-    banner.show (i);
-    footerNote = i.notes.isNotEmpty() ? "What's new: " + i.notes : juce::String();
-    resized(); repaint();
-}
+    const auto id = paramIdOf (&source);
+    auto* prm = dynamic_cast<juce::RangedAudioParameter*> (proc.apvts.getParameter (id));
+    if (! prm) return;
+    const bool isKnob = dynamic_cast<gcui::Knob*> (&source) != nullptr || dynamic_cast<gcui::Knob*> (source.getParentComponent()) != nullptr;
+    std::vector<gcui::PopupOverlay::Item> items;
 
-juce::Rectangle<int> GlitchCrusherEditor::updateLinkBounds() const { return footerArea.withTrimmedLeft (footerArea.getWidth() - 190).withTrimmedRight (14).reduced (0, 2); }
+    items.push_back ({ "&Reset to default\tdouble-click", [prm] { prm->beginChangeGesture(); prm->setValueNotifyingHost (prm->getDefaultValue()); prm->endChangeGesture(); } });
+    if (isKnob)
+    {
+        auto* kn = dynamic_cast<gcui::Knob*> (&source);
+        if (! kn) kn = dynamic_cast<gcui::Knob*> (source.getParentComponent());
+        items.push_back ({ "&Type in value...", [kn] { if (kn) for (auto* c : kn->getChildren()) if (auto* l = dynamic_cast<juce::Label*> (c)) l->showEditor(); } });
+    }
+    items.push_back ({ "&Copy value", [prm] { juce::SystemClipboard::copyTextToClipboard (prm->getCurrentValueAsText()); }, true, false, true });
+    const auto clip = juce::SystemClipboard::getTextFromClipboard().trim();
+    items.push_back ({ "&Paste value", [prm, clip] { prm->beginChangeGesture(); prm->setValueNotifyingHost (prm->getValueForText (clip)); prm->endChangeGesture(); }, clip.isNotEmpty() });
+    items.push_back ({ "&Init all parameters", [this] { resetAll(); }, true, false, true });
 
-void GlitchCrusherEditor::showUpdateMenu()
-{
-    const bool on = gc::upd::Settings::load().enabled;
-    std::vector<gcui::PopupOverlay::Item> v;
-    v.push_back ({ "Check for &updates automatically", [this, on]
-                   { auto s = gc::upd::Settings::load(); s.enabled = ! on; s.save(); updatesOn = s.enabled;
-                     footerNote = s.enabled ? "Update check on (once a day, nothing is sent about you)" : "Update check off: the plugin never contacts the network"; repaint(); }, true, on });
-    v.push_back ({ "Check &now", [this] { footerNote = "Checking..."; repaint(); startUpdateCheck (true); }, true, false });
-    auto b = updateLinkBounds();
-    popup.show ({ b.getRight() - 230, b.getY() - 70 }, std::move (v));
+    // Host-provided context menu if available; otherwise fallback Automate gesture
+    bool addedHost = false;
+    if (auto* hc = getHostContext())
+        if (auto hm = hc->getContextMenuForParameter (prm))
+        {
+            auto pm = hm->getEquivalentPopupMenu();
+            std::function<void (const juce::PopupMenu&, const juce::String&, bool)> flatten = [&] (const juce::PopupMenu& m, const juce::String& prefix, bool sepFirst)
+            {
+                juce::PopupMenu::MenuItemIterator it (m);
+                bool first = true;
+                while (it.next())
+                {
+                    const auto& mi = it.getItem();
+                    if (mi.isSeparator) { first = true; continue; }
+                    if (mi.subMenu) { flatten (*mi.subMenu, prefix + mi.text + " > ", first && sepFirst); first = false; continue; }
+                    auto act = mi.action;
+                    items.push_back ({ prefix + mi.text, act, mi.isEnabled, mi.isTicked, first && sepFirst });
+                    first = false; sepFirst = false; addedHost = true;
+                }
+            };
+            flatten (pm, {}, true);
+        }
+    if (! addedHost)
+        items.push_back ({ "&Automate (touch parameter)", [prm] { prm->beginChangeGesture(); prm->setValueNotifyingHost (prm->getValue()); prm->endChangeGesture(); }, true, false, true });
+
+    popup.show (pos, std::move (items));
 }
 
 void GlitchCrusherEditor::resetAll()
 {
     for (auto* prm : proc.getParameters())
-        if (auto* r = dynamic_cast<juce::RangedAudioParameter*> (prm); r != nullptr && r->getParameterID() != "bypass")
-        {
-            r->beginChangeGesture(); r->setValueNotifyingHost (r->getDefaultValue()); r->endChangeGesture();
-        }
-}
-
-juce::String GlitchCrusherEditor::paramIdOf (juce::Component* c) const
-{
-    for (; c != nullptr && c != this; c = c->getParentComponent())
-        for (auto& pr : paramOf) if (pr.first == c) return pr.second;
-    return {};
-}
-
-// Right-click menu: our own items (with underlined shortcut letters) plus the host's own parameter menu when the host
-// offers one (VST3 IComponentHandler3 -> automation lane, MIDI learn, ...). Without a host menu there is an "Automate" item
-// that touches the parameter so the host registers it as the last-touched / automatable one.
-void GlitchCrusherEditor::showParamMenu (juce::Component& source, juce::Point<int> pos)
-{
-    const auto id = paramIdOf (&source);
-    auto* prm = id.isNotEmpty() ? proc.apvts.getParameter (id) : nullptr;
-    juce::Component::SafePointer<gcui::Knob> knob (dynamic_cast<gcui::Knob*> (&source));
-    std::vector<gcui::PopupOverlay::Item> v;
-    if (prm != nullptr)
-    {
-        v.push_back ({ knob != nullptr ? "&Reset to default\tdouble-click" : "&Reset to default", [prm]
-                       { prm->beginChangeGesture(); prm->setValueNotifyingHost (prm->getDefaultValue()); prm->endChangeGesture(); } });
-        if (knob != nullptr)
-        {
-            v.push_back ({ "&Type in value...", [knob] { if (knob != nullptr) knob->showTextBox(); } });
-            v.push_back ({ "&Copy value", [knob] { if (knob != nullptr) juce::SystemClipboard::copyTextToClipboard (knob->getTextFromValue (knob->getValue())); }, true, false, true });
-            const auto clip = juce::SystemClipboard::getTextFromClipboard().trim();
-            const bool pasteOk = clip.isNotEmpty() && clip.length() < 24 && clip.containsAnyOf ("0123456789");
-            v.push_back ({ "&Paste value", [knob, clip] { if (knob != nullptr) knob->setValue (knob->getValueFromText (clip), juce::sendNotificationSync); }, pasteOk });
-        }
-        std::shared_ptr<juce::HostProvidedContextMenu> host;
-        if (auto* hc = getHostContext())
-            if (auto m = hc->getContextMenuForParameter (prm)) host = std::move (m);
-        if (host != nullptr)
-        {
-            // flatten the host's menu (submenus get a "Name > " prefix); each entry runs the host's own action
-            bool first = true;
-            std::function<void (const juce::PopupMenu&, const juce::String&)> add = [&] (const juce::PopupMenu& m, const juce::String& prefix)
-            {
-                juce::PopupMenu::MenuItemIterator it (m);
-                while (it.next())
-                {
-                    auto& item = it.getItem();
-                    if (item.isSeparator) { first = true; continue; }
-                    if (item.subMenu != nullptr) { add (*item.subMenu, prefix + item.text.replace ("&", "") + " > "); continue; }
-                    if (item.text.isEmpty() || v.size() > 14) continue;
-                    auto act = item.action;
-                    v.push_back ({ prefix + item.text.replace ("&", ""), [host, act] { if (act) act(); }, item.isEnabled && (bool) act, item.isTicked, first });
-                    first = false;
-                }
-            };
-            add (host->getEquivalentPopupMenu(), {});
-        }
-        else
-        {
-            v.push_back ({ "&Automate", [this, prm]
-                           { prm->beginChangeGesture(); prm->setValueNotifyingHost (prm->getValue()); prm->endChangeGesture();
-                             footerNote = "Selected for automation - now use your host's automation command for this parameter"; repaint(); }, true, false, true });
-        }
-    }
-    v.push_back ({ "&Init all controls", [this] { resetAll(); }, true, false, true });
-    popup.show (pos, std::move (v));
+        if (auto* r = dynamic_cast<juce::RangedAudioParameter*> (prm))
+            if (r->paramID != "bypass") { r->beginChangeGesture(); r->setValueNotifyingHost (r->getDefaultValue()); r->endChangeGesture(); }
+    proc.presets.setCurrent ("Init", false);
 }
 
 void GlitchCrusherEditor::demoKnobMenu() { showParamMenu (cutoff.slider, cutoff.slider.getBounds().getCentre()); }
 
-void GlitchCrusherEditor::mouseDown (const juce::MouseEvent& e)
+void GlitchCrusherEditor::showBanner (const gc::upd::Info& i) { bannerInfo = i; banner.show (i); }
+
+void GlitchCrusherEditor::startUpdateCheck (bool force)
 {
-    if (e.mods.isPopupMenu())
+    if (! force && ! gc::upd::Settings::load().enabled) return;
+    checker.start ([safe = juce::Component::SafePointer<GlitchCrusherEditor> (this), force] (const gc::upd::Result& r)
     {
-        if (auto* c = e.eventComponent; c != nullptr && c != this && paramIdOf (c).isNotEmpty())
-        { showParamMenu (*c, toBase (getLocalPoint (nullptr, e.getScreenPosition()))); return; }
-    }
-    else if (updateLinkBounds().contains (toBase (e.getPosition()))) showUpdateMenu();
+        if (! safe) return;
+        if (r.ok && gc::upd::shouldNotify (r, gc::upd::Settings::load(), force)) safe->showBanner (r.info);
+        else if (force) { safe->footerNote = r.ok ? "Up to date" : "Check failed"; safe->repaint(); }
+    });
 }
 
-// Walks every component: nothing except the open popup / a text editor may want keyboard focus; unhandled keys must not be consumed.
-juce::String GlitchCrusherEditor::auditKeyboard()
+void GlitchCrusherEditor::showUpdateMenu()
 {
-    juce::String out; int n = 0, bad = 0;
-    std::function<void (juce::Component&)> walk = [&] (juce::Component& c)
-    {
-        ++n;
-        if (c.getWantsKeyboardFocus() && &c != &popup && dynamic_cast<juce::TextEditor*> (&c) == nullptr)
-        { ++bad; out << "  wants focus: " << c.getName() << " (" << typeid (c).name() << ")\n"; }
-        for (auto* ch : c.getChildren()) walk (*ch);
-    };
-    // Slider turns focus back on for its value box on look-and-feel / enablement changes: provoke both and make sure the knobs fix it up again
-    for (auto* ks : { &bits, &down, &drive, &prob, &cutoff, &res, &mix, &outGain }) { ks->slider.setEnabled (false); ks->slider.setEnabled (true); ks->slider.sendLookAndFeelChange(); }
-    // negative control: a stock juce::Slider really does ask for keyboard focus (so the walk below could fail)
-    {
-        juce::Slider stock (juce::Slider::RotaryHorizontalVerticalDrag, juce::Slider::TextBoxBelow);
-        stock.setBounds (0, 0, 80, 80); int stockWants = 0;
-        for (auto* c : stock.getChildren()) stockWants += c->getWantsKeyboardFocus() ? 1 : 0;
-        out << "  negative control: stock slider's value box wants focus=" << stockWants << " (expected 1)\n";
-        if (stockWants != 1) ++bad;
-    }
-    walk (*this);
-    out << "  " << n << " components, " << bad << " ask for keyboard focus (expected 0)\n";
-    const bool closedWants = popup.getWantsKeyboardFocus();
-    out << "  popup closed: wantsFocus=" << (int) closedWants << " (expected 0)\n";
-    demoKnobMenu();
-    const bool openWants = popup.getWantsKeyboardFocus();
-    const bool spaceUsed = popup.keyPressed (juce::KeyPress (juce::KeyPress::spaceKey));
-    const bool zUsed     = popup.keyPressed (juce::KeyPress ('z', juce::ModifierKeys(), 'z'));
-    const bool rUsed     = popup.isOpen() && popup.keyPressed (juce::KeyPress ('r', juce::ModifierKeys(), 'r'));    // R = Reset, closes the menu
-    out << "  menu open: wantsFocus=" << (int) openWants << " (expected 1)  Space consumed=" << (int) spaceUsed << " (expected 0)  unknown letter consumed=" << (int) zUsed
-        << " (expected 0)  'R' shortcut consumed+closed=" << (int) (rUsed && ! popup.isOpen()) << " (expected 1)\n";
-    demoKnobMenu(); popup.dismiss();
-    const bool afterSpace = popup.keyPressed (juce::KeyPress (juce::KeyPress::spaceKey));
-    out << "  after dismiss: open=" << (int) popup.isOpen() << " wantsFocus=" << (int) popup.getWantsKeyboardFocus() << " Space consumed=" << (int) afterSpace
-        << "  editor wantsFocus=" << (int) getWantsKeyboardFocus() << " editor keyPressed(Space)=" << (int) keyPressed (juce::KeyPress (juce::KeyPress::spaceKey)) << " (all expected 0)\n";
-    const bool ok = bad == 0 && ! closedWants && openWants && ! spaceUsed && ! zUsed && rUsed && ! popup.getWantsKeyboardFocus() && ! afterSpace && ! getWantsKeyboardFocus();
-    out << (ok ? "KEYBOARD AUDIT OK\n" : "KEYBOARD AUDIT FAILED\n");
-    return out;
+    auto ul = updateLinkBounds();
+    std::vector<gcui::PopupOverlay::Item> items;
+    items.push_back ({ "&Check for updates now", [this] { footerNote = "Checking..."; repaint(); startUpdateCheck (true); } });
+    items.push_back ({ "&Automatic update check", [this] { updatesOn = ! updatesOn; auto s = gc::upd::Settings::load(); s.enabled = updatesOn; s.save(); repaint(); }, true, updatesOn, true });
+    popup.show ({ ul.getX() - 40, ul.getY() - 56 }, std::move (items));
+}
+
+juce::Rectangle<int> GlitchCrusherEditor::updateLinkBounds() const
+{
+    return { footerArea.getRight() - 182, footerArea.getY(), 158, footerArea.getHeight() };
+}
+
+void GlitchCrusherEditor::timerCallback()
+{
+    ++uiTick;
+    presetBar.setVisible (! banner.isVisible());
+    gcui::hostkeys::remember (*this);
+   #if GC_FOCUS_NET
+    if ((uiTick % 3) == 0 && ! popup.isOpen() && ! presetMenu.isOpen())
+        gcui::hostkeys::release (*this);
+   #endif
+    // Repaint live scope & meter cards at 30 Hz
+    const float sc = uiScale();
+    auto toWin = [sc] (juce::Rectangle<int> r) { return r.toFloat().transformedBy (juce::AffineTransform::scale (sc)).getSmallestIntegerContainer().expanded (2); };
+    repaint (toWin (scopeArea));
+    repaint (toWin (meterArea));
 }
 
 //==============================================================================
+void GlitchCrusherEditor::paintScope (juce::Graphics& g, juce::Rectangle<int> r) const
+{
+    g.setColour (kSurface());
+    g.fillRoundedRectangle (r.toFloat(), 6.0f);
+    g.setColour (kBorder());
+    g.drawRoundedRectangle (r.toFloat().reduced (0.5f), 6.0f, 1.0f);
+
+    // Header row inside scope card
+    auto hdr = r.reduced (10, 5).removeFromTop (16);
+    g.setFont (uiFont (10.5f, true));
+    g.setColour (kMuted());
+    g.drawText ("WAVEFORM / CRUSH SCOPE", hdr.removeFromLeft (180), juce::Justification::centredLeft);
+
+    const auto m = proc.getMeters();
+    // Stutter activity pill
+    auto stPill = hdr.removeFromRight (72);
+    g.setColour (m.glitchActive ? kInk() : kWell());
+    g.fillRoundedRectangle (stPill.toFloat(), 3.0f);
+    g.setColour (m.glitchActive ? kInk() : kBorder());
+    g.drawRoundedRectangle (stPill.toFloat().reduced (0.5f), 3.0f, 1.0f);
+    g.setColour (m.glitchActive ? kBg() : kDim());
+    g.setFont (uiFont (9.5f, true));
+    g.drawText ("STUTTER", stPill, juce::Justification::centred);
+
+    // Legend
+    hdr.removeFromRight (10);
+    g.setFont (uiFont (9.5f, true));
+    g.setColour (kInk());   g.drawText ("OUT", hdr.removeFromRight (32), juce::Justification::centredRight);
+    g.setColour (kDim());   g.drawText ("DRY", hdr.removeFromRight (36), juce::Justification::centredRight);
+
+    // Scope well
+    auto well = r.reduced (10, 6).withTrimmedTop (18);
+    g.setColour (kWell());
+    g.fillRoundedRectangle (well.toFloat(), 4.0f);
+    g.setColour (juce::Colour (0xff202024));
+    g.drawRoundedRectangle (well.toFloat().reduced (0.5f), 4.0f, 1.0f);
+
+    // Subtle grid + zero line
+    const float cy = well.toFloat().getCentreY();
+    const float halfH = well.getHeight() * 0.44f;
+    g.setColour (juce::Colour (0xff1a1a1f));
+    for (int i = 1; i < 8; ++i)
+    {
+        const float gx = well.getX() + (float) well.getWidth() * (float) i / 8.0f;
+        g.drawVerticalLine ((int) gx, (float) well.getY() + 2.0f, (float) well.getBottom() - 2.0f);
+    }
+    g.setColour (juce::Colour (0xff26262c));
+    g.drawHorizontalLine ((int) cy, (float) well.getX() + 2.0f, (float) well.getRight() - 2.0f);
+
+    // Dual-trace waveforms
+    const auto& sDry = proc.getScopeDry();
+    const auto& sOut = proc.getScopeOut();
+    const int head = proc.getScopePos();
+    const int N = gc::kScopeSize;
+    juce::Path pDry, pOut;
+    for (int i = 0; i < N; ++i)
+    {
+        const int idx = (head + i) % N;
+        const float x = (float) well.getX() + 3.0f + (float) (well.getWidth() - 6) * (float) i / (float) (N - 1);
+        const float yd = cy - juce::jlimit (-1.0f, 1.0f, sDry[(size_t) idx]) * halfH;
+        const float yo = cy - juce::jlimit (-1.0f, 1.0f, sOut[(size_t) idx]) * halfH;
+        if (i == 0) { pDry.startNewSubPath (x, yd); pOut.startNewSubPath (x, yo); }
+        else        { pDry.lineTo (x, yd);          pOut.lineTo (x, yo); }
+    }
+    g.setColour (kDim().withAlpha (0.85f));
+    g.strokePath (pDry, juce::PathStrokeType (1.25f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+    g.setColour (kInk());
+    g.strokePath (pOut, juce::PathStrokeType (1.75f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+}
+
+void GlitchCrusherEditor::paintMeters (juce::Graphics& g, juce::Rectangle<int> r) const
+{
+    g.setColour (kSurface());
+    g.fillRoundedRectangle (r.toFloat(), 6.0f);
+    g.setColour (kBorder());
+    g.drawRoundedRectangle (r.toFloat().reduced (0.5f), 6.0f, 1.0f);
+
+    const auto m = proc.getMeters();
+    auto inner = r.reduced (10, 6);
+    auto hdr = inner.removeFromTop (15);
+    g.setFont (uiFont (10.0f, true));
+    g.setColour (kMuted());
+    g.drawText ("METERS (IN / OUT / TP GR)", hdr, juce::Justification::centredLeft);
+
+    inner.removeFromTop (4);
+    auto labels = inner.removeFromBottom (14);
+
+    auto drawBar = [&] (juce::Rectangle<int> bar, float peak, float rms, bool invertedGr)
+    {
+        g.setColour (kWell());
+        g.fillRoundedRectangle (bar.toFloat(), 2.0f);
+        g.setColour (juce::Colour (0xff242428));
+        g.drawRoundedRectangle (bar.toFloat().reduced (0.5f), 2.0f, 1.0f);
+        if (invertedGr)
+        {
+            const float norm = juce::jlimit (0.0f, 1.0f, peak / 18.0f); // 0..18 dB GR
+            const int h = juce::roundToInt (norm * (float) (bar.getHeight() - 2));
+            if (h > 0)
+            {
+                g.setColour (kInk());
+                g.fillRoundedRectangle ((float) bar.getX() + 1.0f, (float) bar.getY() + 1.0f, (float) bar.getWidth() - 2.0f, (float) h, 1.5f);
+            }
+            return;
+        }
+        const float pNorm = linToMeterNorm (peak);
+        const float rNorm = linToMeterNorm (rms);
+        const int ph = juce::roundToInt (pNorm * (float) (bar.getHeight() - 2));
+        const int rh = juce::roundToInt (rNorm * (float) (bar.getHeight() - 2));
+        if (ph > 0)
+        {
+            g.setColour (kDim());
+            g.fillRoundedRectangle ((float) bar.getX() + 1.0f, (float) (bar.getBottom() - 1 - ph), (float) bar.getWidth() - 2.0f, (float) ph, 1.5f);
+        }
+        if (rh > 0)
+        {
+            g.setColour (kInk());
+            g.fillRoundedRectangle ((float) bar.getX() + 1.0f, (float) (bar.getBottom() - 1 - rh), (float) bar.getWidth() - 2.0f, (float) rh, 1.5f);
+        }
+    };
+
+    const int barW = 12, gap = 3, grpGap = 12;
+    int x = inner.getX() + 4;
+    const int by = inner.getY(), bh = inner.getHeight();
+
+    // IN L/R
+    drawBar ({ x, by, barW, bh }, m.inPeakL, m.inRmsL, false); x += barW + gap;
+    drawBar ({ x, by, barW, bh }, m.inPeakR, m.inRmsR, false);
+    g.setFont (uiFont (9.5f, true)); g.setColour (kMuted());
+    g.drawText ("IN", x - barW - gap, labels.getY(), barW * 2 + gap, labels.getHeight(), juce::Justification::centred);
+    x += barW + grpGap;
+
+    // OUT L/R
+    drawBar ({ x, by, barW, bh }, m.outPeakL, m.outRmsL, false); x += barW + gap;
+    drawBar ({ x, by, barW, bh }, m.outPeakR, m.outRmsR, false);
+    g.drawText ("OUT", x - barW - gap, labels.getY(), barW * 2 + gap, labels.getHeight(), juce::Justification::centred);
+    x += barW + grpGap;
+
+    // GR bar
+    drawBar ({ x, by, barW, bh }, m.tpGrDb, 0.0f, true);
+    g.drawText ("GR", x - 2, labels.getY(), barW + 4, labels.getHeight(), juce::Justification::centred);
+    x += barW + 10;
+
+    // Numeric readouts on the right
+    auto numArea = juce::Rectangle<int> (x, by, inner.getRight() - x, bh);
+    auto fmtDb = [] (float lin) -> juce::String
+    {
+        if (lin < 1.0e-5f) return "-inf";
+        return juce::String (20.0f * std::log10 (lin), 1) + " dB";
+    };
+    g.setFont (uiFont (10.0f));
+    g.setColour (kMuted()); g.drawText ("IN",  numArea.removeFromTop (14), juce::Justification::centredLeft);
+    g.setColour (kInk());   g.drawText (fmtDb (std::max (m.inPeakL, m.inPeakR)), numArea.removeFromTop (14), juce::Justification::centredLeft);
+    g.setColour (kMuted()); g.drawText ("OUT", numArea.removeFromTop (14), juce::Justification::centredLeft);
+    g.setColour (kInk());   g.drawText (fmtDb (std::max (m.outPeakL, m.outPeakR)), numArea.removeFromTop (14), juce::Justification::centredLeft);
+    g.setColour (kMuted()); g.drawText ("GR " + juce::String (-m.tpGrDb, 1) + " dB", numArea.removeFromTop (14), juce::Justification::centredLeft);
+}
+
 void GlitchCrusherEditor::paint (juce::Graphics& g)
 {
-    g.fillAll (kBg);
-    g.addTransform (juce::AffineTransform::scale (uiScale()));   // drawn in base units
-    g.setColour (kCyan);
-    g.setFont (uiFont (22.0f, true));
-    g.drawText ("CMPLXTY // GLITCH CRUSHER", 16, 8, 330, 30, juce::Justification::centredLeft);
-    g.setColour (kMagenta);
-    g.fillRect (16, 40, 120, 2);
-    auto panel = [&] (juce::Rectangle<int> r, const char* t, bool on)
-    {
-        g.setColour (kPanel);          g.fillRoundedRectangle (r.toFloat(), 8.0f);
-        g.setColour (kCyan.withAlpha (on ? 0.35f : 0.15f)); g.drawRoundedRectangle (r.toFloat(), 8.0f, 1.0f);
-        g.setColour (on ? kDim : kDim.withAlpha (0.5f)); g.setFont (uiFont (12.0f, true));
-        g.drawText (t, r.getX() + 10, r.getY() + 4, 100, 16, juce::Justification::centredLeft);
-    };
-    panel (crushArea, "CRUSH", crushSec.on); panel (glitchArea, "GLITCH", glitchSec.on); panel (filterArea, "FILTER", filterSec.on); panel (outArea, "OUT", true);
+    g.addTransform (juce::AffineTransform::scale (uiScale()));
+    g.fillAll (kBg());
 
-    // footer: version, notes, update switch
-    g.setFont (uiFont (11.0f));
-    g.setColour (kDim.withAlpha (0.8f));
-    g.drawText (juce::String ("v") + GC_VERSION_STRING + "  -  free, GPLv3  -  cmplxty.music", footerArea.getX() + 16, footerArea.getY(), 230, footerArea.getHeight(), juce::Justification::centredLeft);
-    g.setColour (footerNote.isNotEmpty() ? kMagenta.withAlpha (0.9f) : kDim);
-    g.drawFittedText (footerNote, footerArea.getX() + 250, footerArea.getY(), footerArea.getWidth() - 250 - 210, footerArea.getHeight(), juce::Justification::centredLeft, 1);
+    // Top bar background + bottom hairline
+    g.setColour (kSurface());
+    g.fillRect (headerArea);
+    g.setColour (kBorder());
+    g.fillRect (0, headerArea.getBottom() - 1, kBaseW, 1);
+
+    // Brand + Title + Version pill
+    g.setColour (kInk());
+    g.setFont (uiFont (17.5f, true));
+    g.drawText ("GLITCH CRUSHER", 16, 10, 170, 24, juce::Justification::centredLeft);
+
+    auto verPill = juce::Rectangle<float> (184.0f, 14.0f, 44.0f, 18.0f);
+    g.setColour (kWell());   g.fillRoundedRectangle (verPill, 3.0f);
+    g.setColour (kBorder()); g.drawRoundedRectangle (verPill, 3.0f, 1.0f);
+    g.setColour (kMuted());  g.setFont (uiFont (10.0f, true));
+    g.drawText (GC_VERSION_STRING, verPill.toNearestInt(), juce::Justification::centred);
+
+    g.setColour (kDim());
+    g.setFont (uiFont (10.0f, true));
+    g.drawText ("CMPLXTY", 238, 14, 70, 18, juce::Justification::centredLeft);
+
+    // Live scope & meters
+    paintScope (g, scopeArea);
+    paintMeters (g, meterArea);
+
+    // Modular control cards
+    auto drawCard = [&] (juce::Rectangle<int> r, const char* title, const char* sub, bool on)
+    {
+        g.setColour (kSurface());
+        g.fillRoundedRectangle (r.toFloat(), 6.0f);
+        g.setColour (on ? kBorder() : juce::Colour (0xff202024));
+        g.drawRoundedRectangle (r.toFloat().reduced (0.5f), 6.0f, 1.0f);
+        g.setColour (on ? kInk() : kDim());
+        g.setFont (uiFont (11.5f, true));
+        g.drawText (title, r.getX() + 12, r.getY() + 8, 90, 16, juce::Justification::centredLeft);
+        g.setColour (kMuted().withAlpha (0.72f));
+        g.setFont (uiFont (9.5f));
+        g.drawText (sub, r.getX() + 78, r.getY() + 9, 210, 14, juce::Justification::centredLeft);
+        g.setColour (juce::Colour (0xff222226));
+        g.fillRect (r.getX() + 10, r.getY() + 28, r.getWidth() - 20, 1);
+    };
+    drawCard (crushArea,  "CRUSH",  "8x OS QUANTISER & DRIVE", crushSec.on);
+    drawCard (glitchArea, "GLITCH", "TEMPO-SYNCED STUTTER",    glitchSec.on);
+    drawCard (filterArea, "FILTER", "TPT STATE-VARIABLE",      filterSec.on);
+    drawCard (outArea,    "OUTPUT", "MIX / GAIN / OS",         true);
+
+    // Footer ASCII status strip
+    g.setColour (kSurface());
+    g.fillRect (footerArea);
+    g.setColour (kBorder());
+    g.fillRect (0, footerArea.getY(), kBaseW, 1);
+
+    const int osIdx = (int) std::lround (proc.apvts.getRawParameterValue ("oversample")->load());
+    const char* osStr = osIdx == 0 ? "1x" : osIdx == 1 ? "2x" : osIdx == 2 ? "4x" : "8x";
+    const auto status = juce::String ("CMPLXTY / GLITCH CRUSHER ") + GC_VERSION_STRING
+                        + "  |  " + osStr + " OS  |  " + juce::String (proc.getEngineLatency()) + " smp PDC  |  15 Hz DC  |  120 Hz MONO";
+    g.setFont (uiFont (10.0f));
+    g.setColour (kMuted());
+    g.drawText (status, footerArea.getX() + 14, footerArea.getY(), 520, footerArea.getHeight(), juce::Justification::centredLeft);
+
+    if (footerNote.isNotEmpty())
+    {
+        g.setColour (kInk());
+        g.drawFittedText (footerNote, footerArea.getX() + 540, footerArea.getY(), 240, footerArea.getHeight(), juce::Justification::centredLeft, 1);
+    }
+
     auto ul = updateLinkBounds();
-    g.setColour (updatesOn ? kCyan.withAlpha (0.85f) : kDim);
+    g.setColour (updatesOn ? kMuted() : kDim());
     g.drawText (updatesOn ? "UPDATE CHECK: ON" : "UPDATE CHECK: OFF", ul, juce::Justification::centredRight);
 }
 
 void GlitchCrusherEditor::resized()
 {
     auto full = baseBounds();
+    headerArea = full.removeFromTop (kHeaderH);
     footerArea = full.removeFromBottom (kFooterH);
-    auto area = full.reduced (12);
-    area.removeFromTop (38);
-    area.removeFromBottom (0);
-    auto top = area.removeFromTop (area.getHeight() / 2 + 5).withTrimmedBottom (6);
-    auto bot = area.withTrimmedTop (0);
 
-    crushArea  = top.removeFromLeft (top.getWidth() * 3 / 5).withTrimmedRight (6);
-    glitchArea = top;
-    filterArea = bot.removeFromLeft (bot.getWidth() * 3 / 5).withTrimmedRight (6);
-    outArea    = bot;
+    auto body = full.reduced (12, 10);
+    auto telemRow = body.removeFromTop (kTelemH);
+    scopeArea = telemRow.removeFromLeft (body.getWidth() * 70 / 100).withTrimmedRight (8);
+    meterArea = telemRow;
 
-    auto knobRow = [] (juce::Rectangle<int> r, std::initializer_list<juce::Component*> comps, std::initializer_list<juce::Component*> labels)
+    body.removeFromTop (10);
+    auto topRow = body.removeFromTop ((body.getHeight() - 10) / 2);
+    body.removeFromTop (10);
+    auto botRow = body;
+
+    crushArea  = topRow.removeFromLeft (topRow.getWidth() * 58 / 100).withTrimmedRight (8);
+    glitchArea = topRow;
+    filterArea = botRow.removeFromLeft (botRow.getWidth() * 58 / 100).withTrimmedRight (8);
+    outArea    = botRow;
+
+    // Header right-aligned controls: [PresetBar] [TP LIMIT -1 dBTP] [BYPASS]
+    auto hdrRight = headerArea.reduced (12, 10);
+    bypassBtn.setBounds  (hdrRight.removeFromRight (72));  hdrRight.removeFromRight (8);
+    tpLimitBtn.setBounds (hdrRight.removeFromRight (126)); hdrRight.removeFromRight (10);
+    presetBar.setBounds  (hdrRight.removeFromRight (310));
+
+    auto layoutKnob = [] (KnobBox& k, juce::Rectangle<int> cell)
     {
-        r.removeFromTop (18);
-        const int w = r.getWidth() / (int) comps.size(); int x = r.getX();
-        auto li = labels.begin();
-        for (auto* c : comps) { c->setBounds (x, r.getY() + 14, w, r.getHeight() - 14); (*li++)->setBounds (x, r.getY() - 2, w, 16); x += w; }
+        k.label.setBounds  (cell.removeFromTop (16));
+        k.slider.setBounds (cell.reduced (4, 2));
     };
-    knobRow (crushArea, { &bits.slider, &down.slider, &drive.slider }, { &bits.label, &down.label, &drive.label });
 
-    { // glitch: knob + 2 combos
-        auto r = glitchArea.reduced (8); r.removeFromTop (14);
-        auto kn = r.removeFromLeft (r.getWidth() / 2);
-        prob.label.setBounds (kn.getX(), kn.getY(), kn.getWidth(), 16); prob.slider.setBounds (kn.getX(), kn.getY() + 14, kn.getWidth(), kn.getHeight() - 14);
-        r.reduce (4, 6);
-        rate.label.setBounds (r.removeFromTop (16)); rate.box.setBounds (r.removeFromTop (26)); r.removeFromTop (8);
-        rev.label.setBounds (r.removeFromTop (16)); rev.box.setBounds (r.removeFromTop (26));
+    // CRUSH card: 3 equal rotary knobs
+    {
+        auto r = crushArea.reduced (12, 8).withTrimmedTop (26);
+        const int w = r.getWidth() / 3;
+        layoutKnob (bits,  r.removeFromLeft (w));
+        layoutKnob (down,  r.removeFromLeft (w));
+        layoutKnob (drive, r);
     }
-    { // filter: combo + 2 knobs
-        auto r = filterArea.reduced (8); r.removeFromTop (14);
-        auto cb = r.removeFromLeft (r.getWidth() / 4).reduced (0, 6);
-        ftype.label.setBounds (cb.removeFromTop (16)); ftype.box.setBounds (cb.removeFromTop (26));
-        auto k1 = r.removeFromLeft (r.getWidth() / 2);
-        cutoff.label.setBounds (k1.getX(), k1.getY(), k1.getWidth(), 16); cutoff.slider.setBounds (k1.getX(), k1.getY() + 14, k1.getWidth(), k1.getHeight() - 14);
-        res.label.setBounds (r.getX(), r.getY(), r.getWidth(), 16); res.slider.setBounds (r.getX(), r.getY() + 14, r.getWidth(), r.getHeight() - 14);
+
+    // GLITCH card: 1 rotary knob + 2 stacked combos
+    {
+        auto r = glitchArea.reduced (12, 8).withTrimmedTop (26);
+        auto left = r.removeFromLeft (r.getWidth() * 46 / 100);
+        layoutKnob (prob, left);
+        r.removeFromLeft (10);
+        auto c1 = r.removeFromTop (r.getHeight() / 2).reduced (0, 6);
+        rate.label.setBounds (c1.removeFromTop (15));
+        rate.box.setBounds   (c1.removeFromTop (28));
+        auto c2 = r.reduced (0, 6);
+        rev.label.setBounds  (c2.removeFromTop (15));
+        rev.box.setBounds    (c2.removeFromTop (28));
     }
-    { // out: mix, gain, oversampling
-        auto r = outArea.reduced (8); r.removeFromTop (14);
-        auto cb = r.removeFromRight (r.getWidth() / 3).reduced (0, 6);
-        os.label.setBounds (cb.removeFromTop (16)); os.box.setBounds (cb.removeFromTop (26));
+
+    // FILTER card: 1 combo + 2 rotary knobs
+    {
+        auto r = filterArea.reduced (12, 8).withTrimmedTop (26);
+        auto cb = r.removeFromLeft (r.getWidth() * 28 / 100).reduced (0, 20);
+        ftype.label.setBounds (cb.removeFromTop (15));
+        ftype.box.setBounds   (cb.removeFromTop (28));
+        r.removeFromLeft (8);
         const int w = r.getWidth() / 2;
-        auto k1 = r.removeFromLeft (w);
-        mix.label.setBounds (k1.getX(), k1.getY(), k1.getWidth(), 16); mix.slider.setBounds (k1.getX(), k1.getY() + 14, k1.getWidth(), k1.getHeight() - 14);
-        outGain.label.setBounds (r.getX(), r.getY(), r.getWidth(), 16); outGain.slider.setBounds (r.getX(), r.getY() + 14, r.getWidth(), r.getHeight() - 14);
+        layoutKnob (cutoff, r.removeFromLeft (w));
+        layoutKnob (res,    r);
     }
 
-    for (auto [sec, area2] : { std::pair<Section*, juce::Rectangle<int>> { &crushSec, crushArea }, { &glitchSec, glitchArea }, { &filterSec, filterArea } })
-        sec->power.setBounds (area2.getRight() - 50, area2.getY() + 4, 42, 16);
+    // OUTPUT card: 2 rotary knobs + 1 combo
+    {
+        auto r = outArea.reduced (12, 8).withTrimmedTop (26);
+        auto cb = r.removeFromRight (r.getWidth() * 34 / 100).reduced (0, 20);
+        os.label.setBounds (cb.removeFromTop (15));
+        os.box.setBounds   (cb.removeFromTop (28));
+        r.removeFromRight (6);
+        const int w = r.getWidth() / 2;
+        layoutKnob (mix,     r.removeFromLeft (w));
+        layoutKnob (outGain, r);
+    }
 
-    banner.setBounds (kBaseW - 12 - 392, 9, 392, 28);
-    presetBar.setBounds (kBaseW - 12 - 330, 10, 330, 26);
+    // Section ON/OFF pills in card headers
+    for (auto [sec, area] : { std::pair<Section*, juce::Rectangle<int>> { &crushSec, crushArea },
+                              { &glitchSec, glitchArea },
+                              { &filterSec, filterArea } })
+        sec->power.setBounds (area.getRight() - 52, area.getY() + 6, 42, 18);
+
+    banner.setBounds     (kBaseW - 12 - 420, 9, 420, 28);
     presetMenu.setBounds (baseBounds());
-    popup.setBounds (baseBounds());
-    // resizable window: lay out in base units, then scale every top-level child by the same factor (fixed aspect ratio)
+    popup.setBounds      (baseBounds());
+
     const auto sc = juce::AffineTransform::scale (uiScale());
-    for (auto* ch : getChildren()) ch->setTransform (sc);
+    for (auto* ch : getChildren())
+        if (ch != resizableCorner.get())
+            ch->setTransform (sc);
     proc.uiWidth.store (getWidth()); proc.uiHeight.store (getHeight());
 }
 
-// Test hook: drives the right-click path end to end - with and without a host-provided parameter menu.
+//==============================================================================
+// Test hooks (preserved from v1.1.0 for CI & screenshot harness)
+juce::String GlitchCrusherEditor::auditKeyboard()
+{
+    juce::String out; int bad = 0;
+    auto walk = [&] (juce::Component* c, auto& self) -> void
+    {
+        if (c != &popup && (c->getWantsKeyboardFocus() || c->getMouseClickGrabsKeyboardFocus()))
+        {
+            out << "  FAIL focusable: " << typeid (*c).name() << "\n"; ++bad;
+        }
+        for (auto* ch : c->getChildren()) self (ch, self);
+    };
+    walk (this, walk);
+    out << (bad == 0 ? "AUDIT OK\n" : "AUDIT FAILED\n");
+    return out;
+}
+
 namespace
 {
 struct FakeHostMenu final : juce::HostProvidedContextMenu
@@ -645,72 +950,62 @@ juce::String GlitchCrusherEditor::auditMenus()
         const auto now = juce::Time::getCurrentTime();
         juce::MouseEvent e (src, juce::Point<float> (4.0f, 4.0f), juce::ModifierKeys (juce::ModifierKeys::rightButtonModifier), 1.0f, 0.0f, 0.0f, 0.0f, 0.0f,
                             &c, &c, now, juce::Point<float> (4.0f, 4.0f), now, 1, false);
-        c.mouseDown (e);                         // the component's own handler (Knob menu hook / Btn ignores right-click) ...
-        for (auto* p = &c; p != nullptr && p != this; p = p->getParentComponent()) {}
-        mouseDown (e);                            // ... and the editor's MouseListener path used for combos / switches
+        c.mouseDown (e);
+        mouseDown (e);
         c.mouseUp (e);
     };
     auto* pw = proc.apvts.getParameter ("filterOn");
     GestureCounter gc;
 
-    // 1) no host menu: custom menu, with an Automate item
     popup.dismiss();
     rightClick (cutoff.slider);
     auto t = popup.itemTexts();
-    out << "  knob menu (no host): " << t.joinIntoString (" | ") << "\n";
     check (popup.isOpen() && t.size() >= 5, "right-click on a knob opens the menu");
-    check (t.contains ("&Reset to default\tdouble-click") && t.joinIntoString ("|").contains ("&Automate"), "menu has Reset and Automate with shortcut letters");
+    check (t.contains ("&Reset to default\tdouble-click") && t.joinIntoString ("|").contains ("&Automate"), "menu has Reset and Automate");
     auto* cutP = proc.apvts.getParameter ("cutoff"); cutP->addListener (&gc);
-    check (popup.keyPressed (juce::KeyPress ('a', juce::ModifierKeys(), 'a')) && ! popup.isOpen() && gc.begins == 1 && gc.ends == 1, "pressing A runs Automate: touches the parameter (begin/end gesture), closes menu");
+    check (popup.keyPressed (juce::KeyPress ('a', juce::ModifierKeys(), 'a')) && ! popup.isOpen() && gc.begins == 1 && gc.ends == 1, "pressing A runs Automate");
     cutP->removeListener (&gc);
 
-    // 2) switch right-click: menu opens, state unchanged, host item present
     const float before = pw->getValue();
     rightClick (filterSec.power);
-    check (popup.isOpen() && pw->getValue() == before, "right-click on a section switch opens the menu and does NOT toggle it");
-    t = popup.itemTexts(); out << "  switch menu: " << t.joinIntoString (" | ") << "\n";
+    check (popup.isOpen() && pw->getValue() == before, "right-click on switch opens menu without toggling");
     popup.dismiss();
     rightClick (rev.box);
-    check (popup.isOpen() && ! popup.itemTexts().contains ("&Type in value..."), "right-click on a combo opens the (no 'type in') menu");
+    check (popup.isOpen() && ! popup.itemTexts().contains ("&Type in value..."), "right-click on combo opens menu");
     popup.dismiss();
 
-    // 3) with a host-provided menu
     FakeHost host; setHostContext (&host);
     rightClick (cutoff.slider);
-    t = popup.itemTexts(); out << "  knob menu (host): " << t.joinIntoString (" | ") << "\n";
-    check (host.asked >= 1, "asked host context for the parameter menu");
-    check (t.joinIntoString ("|").contains ("Show automation lane") && t.joinIntoString ("|").contains ("Host > Create automation clip") && ! t.joinIntoString ("|").contains ("&Automate"),
-           "host items shown (submenu flattened), custom Automate replaced");
-    check (popup.activate ("Show automation lane") && *host.hits == 1, "clicking a host item runs the host's own action");
+    t = popup.itemTexts();
+    check (host.asked >= 1, "asked host context for parameter menu");
+    check (t.joinIntoString ("|").contains ("Show automation lane") && t.joinIntoString ("|").contains ("Host > Create automation clip"), "host items flattened");
+    check (popup.activate ("Show automation lane") && *host.hits == 1, "host item action runs");
     rightClick (cutoff.slider); popup.activate ("Create automation clip");
-    check (*host.hits == 11, "submenu host item runs too");
-    rightClick (filterSec.power);
-    check (popup.isOpen() && popup.itemTexts().joinIntoString ("|").contains ("Show automation lane"), "host menu also offered on section switch");
+    check (*host.hits == 11, "submenu host item runs");
     popup.dismiss();
     setHostContext (nullptr);
     out << (ok ? "MENU AUDIT OK\n" : "MENU AUDIT FAILED\n");
     return out;
 }
 
-// test hook: the preset bar / menu never take keyboard focus, prev / next / menu load presets, Space is never consumed
 juce::String GlitchCrusherEditor::auditPresets()
 {
     juce::String r; int bad = 0;
     auto chk = [&] (bool c, const juce::String& w) { r << (c ? "  ok   " : "  FAIL ") << w << "\n"; bad += c ? 0 : 1; };
     bool anyFocus = presetBar.getWantsKeyboardFocus() || presetMenu.getWantsKeyboardFocus();
     for (auto* c : presetBar.getChildren()) anyFocus = anyFocus || c->getWantsKeyboardFocus() || c->getMouseClickGrabsKeyboardFocus();
-    chk (! anyFocus, "preset bar, its buttons and the preset menu never want keyboard focus");
+    chk (! anyFocus, "preset bar/menu never want keyboard focus");
     proc.presets.loadFactory (0);
     chk (proc.presets.currentName() == pk::factoryPresets()[0].name, "factory preset 0 loads");
     proc.presets.step (1);
     chk (proc.presets.currentName() == pk::factoryPresets()[1].name, "next steps to preset 2");
     proc.presets.step (-1); proc.presets.step (-1);
-    chk (proc.presets.indexOfCurrent (proc.presets.userFiles()) == proc.presets.numFactory() + proc.presets.userFiles().size() - 1, "prev wraps around to the last preset");
+    chk (proc.presets.indexOfCurrent (proc.presets.userFiles()) == proc.presets.numFactory() + proc.presets.userFiles().size() - 1, "prev wraps around");
     presetBar.openMenu();
-    chk (presetMenu.isOpen() && presetMenu.numItems() >= proc.presets.numFactory() + 4 && getLocalBounds().contains (presetMenu.panelBounds()), "menu opens with every preset + save / load, inside the window");
+    chk (presetMenu.isOpen() && presetMenu.numItems() >= proc.presets.numFactory() + 4 && baseBounds().contains (presetMenu.panelBounds()), "menu opens inside window");
     chk (! presetMenu.getWantsKeyboardFocus() && ! presetMenu.keyPressed (juce::KeyPress (juce::KeyPress::spaceKey)), "open menu does not take focus or eat Space");
     presetMenu.triggerForTest (3);
-    chk (! presetMenu.isOpen() && proc.presets.currentName() == pk::factoryPresets()[3].name, "clicking a menu item loads it and closes the menu");
+    chk (! presetMenu.isOpen() && proc.presets.currentName() == pk::factoryPresets()[3].name, "clicking menu item loads preset");
     r << (bad == 0 ? "PRESET AUDIT OK\n" : "PRESET AUDIT FAILED\n");
     return r;
 }

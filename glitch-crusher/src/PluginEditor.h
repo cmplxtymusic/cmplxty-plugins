@@ -4,22 +4,23 @@
 #include "UpdateCheck.h"
 #include "HostKeys.h"
 
-// 1.0.1: when 1, a 10 Hz check hands the native keyboard focus back to the host if the plug-in ever ends up holding it (e.g. after a combo box popup).
-// The real fix is that nothing in the editor wants keyboard focus; set to 0 to test that on its own.
 #ifndef GC_FOCUS_NET
  #define GC_FOCUS_NET 1
 #endif
 
 namespace gcui
 {
-// Bundled UI fonts (Barlow Regular / SemiBold, SIL OFL 1.1): no dependence on whatever fonts the host machine has.
 juce::Typeface::Ptr uiTypeface (bool bold);
-inline juce::Font uiFont (float h, bool bold = false) { return juce::Font (juce::FontOptions (uiTypeface (bold)).withHeight (h * 1.14f)); }
+inline juce::Font uiFont (float h, bool bold = false) { return juce::Font (juce::FontOptions (uiTypeface (bold)).withHeight (h * 1.12f)); }
 
-// Slider that asks its owner for a context menu on right-click (Reset / Type in value / Copy / Paste / Init) and resets on double-click.
 struct Knob : juce::Slider, private juce::Label::Listener
 {
-    Knob() : juce::Slider (juce::Slider::RotaryHorizontalVerticalDrag, juce::Slider::TextBoxBelow) { setWantsKeyboardFocus (false); setMouseClickGrabsKeyboardFocus (false); noFocus(); }
+    Knob() : juce::Slider (juce::Slider::RotaryHorizontalVerticalDrag, juce::Slider::TextBoxBelow)
+    {
+        setWantsKeyboardFocus (false);
+        setMouseClickGrabsKeyboardFocus (false);
+        noFocus();
+    }
     std::function<void (Knob&, juce::Point<int> screenPos)> onContextMenu;
     void mouseDown (const juce::MouseEvent& e) override
     {
@@ -28,10 +29,6 @@ struct Knob : juce::Slider, private juce::Label::Listener
     }
     void mouseUp (const juce::MouseEvent& e) override { if (! e.mods.isPopupMenu()) juce::Slider::mouseUp (e); }
     void mouseDrag (const juce::MouseEvent& e) override { if (! e.mods.isPopupMenu()) juce::Slider::mouseDrag (e); }
-
-    // The value text box is a juce::Label. Slider switches "wants keyboard focus" back ON for it (it is click-to-type) every time the look-and-feel
-    // or the enabled state changes, and a click anywhere near it then moved the native keyboard focus into the plug-in window (Space stopped
-    // reaching the DAW). So after each of those changes: no focus for it, and watch it so the focus goes back to the host when typing ends.
     void lookAndFeelChanged() override { juce::Slider::lookAndFeelChanged(); noFocus(); }
     void enablementChanged() override  { juce::Slider::enablementChanged(); noFocus(); }
 
@@ -46,11 +43,9 @@ private:
         }
     }
     void labelTextChanged (juce::Label*) override {}
-    void editorHidden (juce::Label*, juce::TextEditor&) override { hostkeys::releaseLater (*this); }   // typed value done: Space goes to the host again
+    void editorHidden (juce::Label*, juce::TextEditor&) override { hostkeys::releaseLater (*this); }
 };
 
-// Toggle button for the plug-in UI: never takes keyboard focus (so Space and the other transport keys always reach the host),
-// and a right-click only opens the parameter menu - it must not flip the switch.
 struct Btn : juce::ToggleButton
 {
     Btn() { setWantsKeyboardFocus (false); setMouseClickGrabsKeyboardFocus (false); }
@@ -63,7 +58,6 @@ struct NoFocusCombo : juce::ComboBox
     NoFocusCombo() { setWantsKeyboardFocus (false); setMouseClickGrabsKeyboardFocus (false); }
 };
 
-// Small in-editor popup menu with underlined shortcut letters ("&Reset" -> R is underlined and pressing R runs it).
 class PopupOverlay : public juce::Component
 {
 public:
@@ -72,12 +66,12 @@ public:
     void show (juce::Point<int> where, std::vector<Item> newItems);
     void dismiss();
     bool isOpen() const { return open; }
-    juce::StringArray itemTexts() const { juce::StringArray s; for (auto& i : items) s.add (i.text); return s; }   // test hook
+    juce::StringArray itemTexts() const { juce::StringArray s; for (auto& i : items) s.add (i.text); return s; }
     bool activate (const juce::String& textPart) { for (size_t i = 0; i < items.size(); ++i) if (items[i].enabled && items[i].text.contains (textPart)) { trigger ((int) i); return true; } return false; }
     void paint (juce::Graphics&) override;
     void mouseMove (const juce::MouseEvent&) override;
     void mouseDown (const juce::MouseEvent&) override;
-    bool keyPressed (const juce::KeyPress&) override;   // only its own shortcut letters / arrows / Enter / Esc; everything else (Space ...) returns false -> host
+    bool keyPressed (const juce::KeyPress&) override;
     void focusLost (FocusChangeType) override {}
     bool hitTest (int, int) override { return open; }
 
@@ -111,20 +105,25 @@ public:
     ~GlitchCrusherEditor() override;
     void paint (juce::Graphics&) override;
     void resized() override;
-    static constexpr int kBaseW = 720, kBaseH = 384;    // layout units; the window scales them (resizable, fixed aspect)
+    static constexpr int kBaseW = 960, kBaseH = 560;
     float uiScale() const { return juce::jmax (0.1f, (float) getWidth() / (float) kBaseW); }
     juce::Rectangle<int> baseBounds() const { return { 0, 0, kBaseW, kBaseH }; }
     juce::Point<int> toBase (juce::Point<int> p) const { const float s = uiScale(); return { juce::roundToInt ((float) p.x / s), juce::roundToInt ((float) p.y / s) }; }
     void mouseDown (const juce::MouseEvent&) override;
 
-    // hooks for the screenshot / test harness
     void demoBanner (const gc::upd::Info& i) { showBanner (i); }
     void demoKnobMenu();
-    juce::String auditKeyboard();   // test hooks: focus / key forwarding
-    juce::String auditMenus();      // right-click path with a fake host context menu / without one
+    juce::String auditKeyboard();
+    juce::String auditMenus();
+    pk::PresetBar& getPresetBar() { return presetBar; }
+    pk::PresetMenu& getPresetMenu() { return presetMenu; }
+    juce::String auditPresets();
 
 private:
     void timerCallback() override;
+    void paintScope (juce::Graphics&, juce::Rectangle<int>) const;
+    void paintMeters (juce::Graphics&, juce::Rectangle<int>) const;
+
     struct KnobBox
     {
         gcui::Knob slider;
@@ -147,19 +146,21 @@ private:
     struct Look : juce::LookAndFeel_V4
     {
         Look();
+        void drawRotarySlider (juce::Graphics&, int x, int y, int w, int h, float pos, float start, float end, juce::Slider&) override;
         void drawToggleButton (juce::Graphics&, juce::ToggleButton&, bool highlighted, bool down) override;
         void drawButtonBackground (juce::Graphics&, juce::Button&, const juce::Colour&, bool highlighted, bool down) override;
-        juce::Font getLabelFont (juce::Label& l) override { return gcui::uiFont (dynamic_cast<juce::Slider*> (l.getParentComponent()) != nullptr ? 12.5f : 10.5f); }
-        juce::Font getComboBoxFont (juce::ComboBox&) override { return gcui::uiFont (12.0f); }
+        void drawComboBox (juce::Graphics&, int w, int h, bool isDown, int bx, int by, int bw, int bh, juce::ComboBox&) override;
+        juce::Font getLabelFont (juce::Label& l) override { return gcui::uiFont (dynamic_cast<juce::Slider*> (l.getParentComponent()) != nullptr ? 11.5f : 10.0f, true); }
+        juce::Font getComboBoxFont (juce::ComboBox&) override { return gcui::uiFont (11.5f); }
         juce::Font getPopupMenuFont() override { return gcui::uiFont (11.5f); }
-        juce::Font getTextButtonFont (juce::TextButton&, int) override { return gcui::uiFont (11.0f, true); }
+        juce::Font getTextButtonFont (juce::TextButton&, int) override { return gcui::uiFont (10.5f, true); }
     } look;
 
     void addKnob (KnobBox&, const char* id, const char* name);
     void addCombo (Combo&, const char* id, const char* name);
     void addSection (Section&, const char* paramId, const char* tip);
     void applySectionState (Section&, bool on);
-    void showParamMenu (juce::Component& source, juce::Point<int> pos);   // right-click menu for a knob / combo / switch
+    void showParamMenu (juce::Component& source, juce::Point<int> pos);
     juce::String paramIdOf (juce::Component*) const;
     void resetAll();
     void showBanner (const gc::upd::Info&);
@@ -171,21 +172,20 @@ private:
     KnobBox bits, down, drive, prob, cutoff, res, mix, outGain;
     Combo rate, rev, ftype, os;
     Section crushSec, glitchSec, filterSec;
-    juce::Rectangle<int> crushArea, glitchArea, filterArea, outArea, footerArea;
+    gcui::Btn tpLimitBtn, bypassBtn;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> tpLimitAtt, bypassAtt;
+
+    juce::Rectangle<int> headerArea, scopeArea, meterArea, crushArea, glitchArea, filterArea, outArea, footerArea;
     gcui::PopupOverlay popup;
     pk::PresetBar presetBar { proc.presets };
     pk::PresetMenu presetMenu;
-public:
-    pk::PresetBar& getPresetBar() { return presetBar; }
-    pk::PresetMenu& getPresetMenu() { return presetMenu; }
-    juce::String auditPresets();
-private:
     gcui::UpdateBanner banner;
     gc::upd::Checker checker;
     gc::upd::Info bannerInfo;
     juce::String footerNote;
     bool updatesOn = true;
-    std::vector<std::pair<juce::Component*, juce::String>> paramOf;   // right-click target -> parameter id
+    int uiTick = 0;
+    std::vector<std::pair<juce::Component*, juce::String>> paramOf;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (GlitchCrusherEditor)
 };
