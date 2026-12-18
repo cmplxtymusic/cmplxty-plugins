@@ -167,7 +167,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout SmotherProcessor::parameters
         {
             juce::StringArray names;
             const juce::String id(d.id);
-            if (id == "seq")
+            if (id == "seq" || id == "autogain" || id == "tp_limit" || id == "bypass")
                 names = juce::StringArray{ "Off", "On" };
             else if (id == "kit")
                 for (auto *nm : smother::kitNames)
@@ -210,7 +210,16 @@ bool SmotherProcessor::isBusesLayoutSupported(const BusesLayout &b) const
 void SmotherProcessor::prepareToPlay(double sr, int)
 {
     sampleRate = sr > 1000 ? sr : 48000;
-    engine.prepare(sampleRate);
+    smother::Settings initSettings;
+    for (int i = 0; i < smother::Count; ++i)
+    {
+        const float v = values[i]->load();
+        initSettings.value[i] = std::isfinite(v)
+                                    ? juce::jlimit(smother::definitions[i].low, smother::definitions[i].high, v)
+                                    : smother::definitions[i].initial;
+    }
+    engine.prepare(sampleRate, initSettings);
+    setLatencySamples(engine.getLatencySamples());
     {
         const juce::SpinLock::ScopedLockType sl(lock);
         engine.setPattern(seq);
@@ -299,6 +308,14 @@ void SmotherProcessor::processBlock(juce::AudioBuffer<float> &buffer, juce::Midi
         peak = std::max({ peak, std::abs(lptr[n]), std::abs(rptr[n]) });
     meter.store(peak);
     reduction.store(engine.reductionDb);
+    outPeakL.store(engine.outPeakL, std::memory_order_relaxed);
+    outPeakR.store(engine.outPeakR, std::memory_order_relaxed);
+    outRmsL.store(engine.outRmsL, std::memory_order_relaxed);
+    outRmsR.store(engine.outRmsR, std::memory_order_relaxed);
+    distAutoGainDb.store(engine.distAutoGainDb, std::memory_order_relaxed);
+    for (int i = 0; i < smother::Engine::kScopeSize; ++i)
+        scopeSnap[(size_t)i].store(engine.scopeBuf[(size_t)i], std::memory_order_relaxed);
+    scopeWriteIdx.store(engine.scopeWrite, std::memory_order_relaxed);
     for (int ln = 0; ln < smother::maxLanes; ++ln)
         steps[(size_t)ln].store(engine.currentStep(ln));
     allStep.store(engine.allPlayStep());
@@ -590,8 +607,7 @@ void SmotherProcessor::renderPattern(juce::AudioBuffer<float> &out, double sr, d
         tempoBpm = 120;
     const int N = std::max(16, int(std::llround(loopBeats * loops * 60.0 / tempoBpm * sr)));
     smother::Engine e;
-    e.prepare(sr);
-    e.set(s);
+    e.prepare(sr, s);
     e.setPattern(p);
     out.setSize(2, N);
     out.clear();

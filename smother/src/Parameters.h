@@ -34,6 +34,9 @@ enum Parameter
     Output,
     Seq,
     Kit,
+    AutoGain,
+    TpLimit,
+    Bypass,
     Count
 };
 enum class Rate : int
@@ -93,6 +96,9 @@ inline constexpr std::array<Definition, Count> definitions{{
     { "output", "OUTPUT", -24, 6, -3, "dB", false, 0 },
     { "seq", "SEQ", 0, 1, 1, "", true, 2 },
     { "kit", "KIT", 0, 11, 0, "", true, 12 },
+    { "autogain", "AUTO-GAIN", 0, 1, 1, "", true, 2 },
+    { "tp_limit", "TP LIMIT", 0, 1, 1, "", true, 2 },
+    { "bypass", "BYPASS", 0, 1, 0, "", true, 2 },
 }};
 
 struct Sleeve

@@ -62,6 +62,14 @@ class SmotherProcessor final : public juce::AudioProcessor
 
     juce::AudioProcessorValueTreeState state;
     std::atomic<float> meter{ 0 }, reduction{ 0 };
+    std::atomic<float> outPeakL{ 0 }, outPeakR{ 0 }, outRmsL{ 0 }, outRmsR{ 0 };
+    std::atomic<float> distAutoGainDb{ 0 };
+    void copyScope(std::array<float, smother::Engine::kScopeSize> &dst) const noexcept
+    {
+        const int w = scopeWriteIdx.load(std::memory_order_relaxed);
+        for (int i = 0; i < smother::Engine::kScopeSize; ++i)
+            dst[(size_t)i] = scopeSnap[(size_t)((w + i) & (smother::Engine::kScopeSize - 1))].load(std::memory_order_relaxed);
+    }
     std::atomic<int> allStep{ -1 };
     std::array<std::atomic<int>, smother::maxLanes> steps{};
     std::atomic<double> bpm{ 120 };
@@ -83,5 +91,7 @@ class SmotherProcessor final : public juce::AudioProcessor
     std::atomic<bool> testClock{ false };
     uint32_t patternGen = 1, engineGen = 0;
     std::vector<float> monoScratch;
+    std::array<std::atomic<float>, smother::Engine::kScopeSize> scopeSnap{};
+    std::atomic<int> scopeWriteIdx{ 0 };
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(SmotherProcessor)
 };

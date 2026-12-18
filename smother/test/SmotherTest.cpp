@@ -868,6 +868,17 @@ int main(int argc, char **argv)
         SmotherProcessor p;
         setup(p);
         p.factory(argc > 3 ? std::atoi(argv[3]) : 0);
+        // Drive a little audio so the live scope and meters show the running pattern.
+        p.setTestClock(120.0, true);
+        {
+            juce::AudioBuffer<float> b(2, 256);
+            juce::MidiBuffer m;
+            for (int i = 0; i < 190; ++i)
+            {
+                b.clear();
+                p.processBlock(b, m);
+            }
+        }
         auto ed = std::make_unique<SmotherEditor>(p);
         ed->setVisible(true);
         juce::MessageManager::getInstance()->runDispatchLoopUntil(250);

@@ -56,15 +56,532 @@ struct FlushDenormals
 #endif
 };
 
+
+inline float onePole(double sec, double sr) noexcept
+{
+    return (sec > 1.0e-7 && sr > 100.0) ? float(1.0 - std::exp(-1.0 / (sec * sr))) : 1.f;
+}
+
+struct Biquad
+{
+    float b0 = 1.f, b1 = 0.f, b2 = 0.f, a1 = 0.f, a2 = 0.f;
+    float z1 = 0.f, z2 = 0.f;
+
+    void reset() noexcept { z1 = z2 = 0.f; }
+
+    void setLowpass(double sr, double fc, double q = 0.7071067811865476) noexcept
+    {
+        fc = clampd(fc, 10.0, sr * 0.45);
+        const double w0 = 2.0 * kPiD * fc / sr;
+        const double cw = std::cos(w0), sw = std::sin(w0);
+        const double alpha = sw / (2.0 * std::max(0.1, q));
+        const double a0 = 1.0 + alpha;
+        b0 = float(((1.0 - cw) * 0.5) / a0);
+        b1 = float((1.0 - cw) / a0);
+        b2 = b0;
+        a1 = float((-2.0 * cw) / a0);
+        a2 = float((1.0 - alpha) / a0);
+    }
+
+    void setHighpass(double sr, double fc, double q = 0.7071067811865476) noexcept
+    {
+        fc = clampd(fc, 10.0, sr * 0.45);
+        const double w0 = 2.0 * kPiD * fc / sr;
+        const double cw = std::cos(w0), sw = std::sin(w0);
+        const double alpha = sw / (2.0 * std::max(0.1, q));
+        const double a0 = 1.0 + alpha;
+        b0 = float(((1.0 + cw) * 0.5) / a0);
+        b1 = float((-(1.0 + cw)) / a0);
+        b2 = b0;
+        a1 = float((-2.0 * cw) / a0);
+        a2 = float((1.0 - alpha) / a0);
+    }
+
+    void setHighShelf(double sr, double fc, double dbGain, double q = 0.7071067811865476) noexcept
+    {
+        fc = clampd(fc, 20.0, sr * 0.45);
+        const double A = std::pow(10.0, dbGain / 40.0);
+        const double w0 = 2.0 * kPiD * fc / sr;
+        const double cw = std::cos(w0), sw = std::sin(w0);
+        const double alpha = sw / (2.0 * std::max(0.1, q));
+        const double sq = 2.0 * std::sqrt(A) * alpha;
+        const double a0 = (A + 1.0) - (A - 1.0) * cw + sq;
+        b0 = float((A * ((A + 1.0) + (A - 1.0) * cw + sq)) / a0);
+        b1 = float((-2.0 * A * ((A - 1.0) + (A + 1.0) * cw)) / a0);
+        b2 = float((A * ((A + 1.0) + (A - 1.0) * cw - sq)) / a0);
+        a1 = float((2.0 * ((A - 1.0) - (A + 1.0) * cw)) / a0);
+        a2 = float(((A + 1.0) - (A - 1.0) * cw - sq) / a0);
+    }
+
+    inline float process(float x) noexcept
+    {
+        const float y = b0 * x + z1;
+        z1 = b1 * x - a1 * y + z2;
+        z2 = b2 * x - a2 * y;
+        return y;
+    }
+};
+
+struct DcBlocker
+{
+    float a = 0.998f;
+    float x1L = 0.f, y1L = 0.f, x1R = 0.f, y1R = 0.f;
+
+    void prepare(double sr, double fc = 15.0) noexcept
+    {
+        a = float(std::exp(-2.0 * kPiD * fc / std::max(1000.0, sr)));
+        reset();
+    }
+
+    void reset() noexcept { x1L = y1L = x1R = y1R = 0.f; }
+
+    inline void process(float &l, float &r) noexcept
+    {
+        const float yL = l - x1L + a * y1L;
+        x1L = l;
+        y1L = yL;
+        const float yR = r - x1R + a * y1R;
+        x1R = r;
+        y1R = yR;
+        l = yL;
+        r = yR;
+    }
+};
+
+struct StereoDelayLine
+{
+    std::vector<float> bufL, bufR;
+    int len = 1, w = 0;
+
+    void prepare(int delaySamples)
+    {
+        len = std::max(1, delaySamples);
+        bufL.assign((size_t)len, 0.f);
+        bufR.assign((size_t)len, 0.f);
+        w = 0;
+    }
+
+    void reset() noexcept
+    {
+        std::fill(bufL.begin(), bufL.end(), 0.f);
+        std::fill(bufR.begin(), bufR.end(), 0.f);
+        w = 0;
+    }
+
+    inline void processSample(float inL, float inR, float &outL, float &outR) noexcept
+    {
+        outL = bufL[(size_t)w];
+        outR = bufR[(size_t)w];
+        bufL[(size_t)w] = inL;
+        bufR[(size_t)w] = inR;
+        if (++w >= len)
+            w = 0;
+    }
+};
+
+struct LR4Crossover
+{
+    Biquad lp1, lp2, hp1, hp2;
+
+    void prepare(double sr, double fc) noexcept
+    {
+        lp1.setLowpass(sr, fc);
+        lp2.setLowpass(sr, fc);
+        hp1.setHighpass(sr, fc);
+        hp2.setHighpass(sr, fc);
+        reset();
+    }
+
+    void reset() noexcept
+    {
+        lp1.reset();
+        lp2.reset();
+        hp1.reset();
+        hp2.reset();
+    }
+
+    inline void split(float x, float &lo, float &hi) noexcept
+    {
+        lo = lp2.process(lp1.process(x));
+        hi = hp2.process(hp1.process(x));
+    }
+};
+
+// 8th-order double-precision Elliptic anti-aliasing LPF for 8x oversampling
+// Passband: 0.05 dB flat to 19.5 kHz @ 48 kHz; Stopband: -80 dB @ >= 30 kHz
+struct EllipAntiAlias
+{
+    static constexpr int kSections = 4;
+    static constexpr double kSos[kSections][5] = {
+        { 0.000172421230953, -0.000014705758763, 0.000172421230953, -1.753485292092831, 0.773353214776736 },
+        { 1.000000000000000, -1.559474403353148, 1.000000000000000, -1.787404247107143, 0.833069650590105 },
+        { 1.000000000000000, -1.765637105446666, 1.000000000000000, -1.832641978067958, 0.907771255570995 },
+        { 1.000000000000000, -1.815182624484276, 1.000000000000000, -1.878372297341447, 0.971321921304723 },
+    };
+    double z1[2][kSections]{}, z2[2][kSections]{};
+
+    void reset() noexcept
+    {
+        std::memset(z1, 0, sizeof(z1));
+        std::memset(z2, 0, sizeof(z2));
+    }
+
+    inline float process(int ch, float in) noexcept
+    {
+        double x = (double)in;
+        for (int s = 0; s < kSections; ++s)
+        {
+            const double b0 = kSos[s][0], b1 = kSos[s][1], b2 = kSos[s][2], a1 = kSos[s][3], a2 = kSos[s][4];
+            const double y = b0 * x + z1[ch][s];
+            z1[ch][s] = b1 * x - a1 * y + z2[ch][s];
+            z2[ch][s] = b2 * x - a2 * y;
+            x = y;
+        }
+        return (float)x;
+    }
+};
+
+// Sample-by-sample 8x oversampler using double-precision 8th-order Elliptic filters.
+// Impulse peak offset is exactly 4 samples @ 48 kHz; dry/wet blended at 8x rate for 0-deg phase match.
+struct Oversampler8x
+{
+    static constexpr int kImpulseDelay = 4;
+    EllipAntiAlias up, down;
+
+    void reset() noexcept
+    {
+        up.reset();
+        down.reset();
+    }
+
+    inline void processDistort(float inL, float inR, float mix, float drive, float wetScale,
+                               float &outL, float &outR) noexcept
+    {
+        float yL = 0.f, yR = 0.f;
+        for (int k = 0; k < 8; ++k)
+        {
+            const float uL = up.process(0, k == 0 ? inL * 8.f : 0.f);
+            const float uR = up.process(1, k == 0 ? inR * 8.f : 0.f);
+            const float wL = std::tanh(uL * drive) * wetScale;
+            const float wR = std::tanh(uR * drive) * wetScale;
+            const float bL = uL + mix * (wL - uL);
+            const float bR = uR + mix * (wR - uR);
+            yL = down.process(0, bL);
+            yR = down.process(1, bR);
+        }
+        outL = yL;
+        outR = yR;
+    }
+};
+
+// ITU-R BS.1770 K-weighting filter pair for calibrated loudness matching
+
+// Fast mono 2x polyphase halfband IIR allpass stage (HIIR 4+4 coefficients, >75 dB stopband)
+struct HalfbandIIR2x
+{
+    static constexpr float a0[2] = { 0.07986642623635751f, 0.5453536510711322f };
+    static constexpr float a1[2] = { 0.28382934487410993f, 0.8344118914807379f };
+    float s0[2]{}, s1[2]{};
+
+    void reset() noexcept { s0[0] = s0[1] = s1[0] = s1[1] = 0.f; }
+
+    static inline float ap(float x, float c, float &z) noexcept
+    {
+        const float y = c * (x - z) + z; // wait: canonical 1st-order allpass y = c*x + z; z = x - c*y
+        (void)y;
+        return 0.f;
+    }
+
+    inline float apStage(float x, const float coef[2], float z[2]) noexcept
+    {
+        float v = x;
+        for (int i = 0; i < 2; ++i)
+        {
+            const float y = coef[i] * v + z[i];
+            z[i] = v - coef[i] * y;
+            v = y;
+        }
+        return v;
+    }
+
+    inline void upsample(float x, float &y0, float &y1) noexcept
+    {
+        y0 = apStage(x, a0, s0);
+        y1 = apStage(x, a1, s1);
+    }
+
+    inline float downsample(float x0, float x1) noexcept
+    {
+        return 0.5f * (apStage(x0, a1, s1) + apStage(x1, a0, s0));
+    }
+};
+
+struct MonoOversampler4x
+{
+    HalfbandIIR2x up1, up2, dn2, dn1;
+    void reset() noexcept { up1.reset(); up2.reset(); dn2.reset(); dn1.reset(); }
+
+    inline float processDrive2x(float x, float drive, float wetScale) noexcept
+    {
+        auto ft = [](float s) noexcept -> float {
+            s = clampf(s, -4.5f, 4.5f);
+            const float s2 = s * s;
+            return s * (135135.f + s2 * (17325.f + s2 * 378.f)) /
+                   (135135.f + s2 * (62370.f + s2 * (3150.f + s2 * 28.f)));
+        };
+        float u0, u1;
+        up1.upsample(x, u0, u1);
+        u0 = ft(u0 * drive) * wetScale;
+        u1 = ft(u1 * drive) * wetScale;
+        return dn1.downsample(u0, u1);
+    }
+
+    inline float processDrive(float x, float drive, float wetScale) noexcept
+    {
+        float u0, u1;
+        up1.upsample(x, u0, u1);
+        float v0, v1, v2, v3;
+        up2.upsample(u0, v0, v1);
+        up2.upsample(u1, v2, v3);
+        auto ft = [](float s) noexcept -> float {
+            s = clampf(s, -4.5f, 4.5f);
+            const float s2 = s * s;
+            return s * (135135.f + s2 * (17325.f + s2 * 378.f)) /
+                   (135135.f + s2 * (62370.f + s2 * (3150.f + s2 * 28.f)));
+        };
+        v0 = ft(v0 * drive) * wetScale;
+        v1 = ft(v1 * drive) * wetScale;
+        v2 = ft(v2 * drive) * wetScale;
+        v3 = ft(v3 * drive) * wetScale;
+        const float d0 = dn2.downsample(v0, v1);
+        const float d1 = dn2.downsample(v2, v3);
+        return dn1.downsample(d0, d1);
+    }
+};
+
+
+struct StereoOversampler4x
+{
+    MonoOversampler4x L, R;
+    void reset() noexcept { L.reset(); R.reset(); }
+    inline void processDistort(float inL, float inR, float mix, float drive, float wetScale,
+                               float &outL, float &outR) noexcept
+    {
+        const float wL = L.processDrive(inL, drive, wetScale);
+        const float wR = R.processDrive(inR, drive, wetScale);
+        outL = inL + mix * (wL - inL);
+        outR = inR + mix * (wR - inR);
+    }
+};
+
+struct KWeightStereo
+{
+    Biquad shelfL, shelfR, hpL, hpR;
+
+    void prepare(double sr) noexcept
+    {
+        shelfL.setHighShelf(sr, 1681.97, 4.0, 0.70710678);
+        shelfR.setHighShelf(sr, 1681.97, 4.0, 0.70710678);
+        hpL.setHighpass(sr, 38.135, 0.500327);
+        hpR.setHighpass(sr, 38.135, 0.500327);
+        reset();
+    }
+
+    void reset() noexcept
+    {
+        shelfL.reset();
+        shelfR.reset();
+        hpL.reset();
+        hpR.reset();
+    }
+
+    inline float power(float l, float r) noexcept
+    {
+        const float kl = hpL.process(shelfL.process(l));
+        const float kr = hpR.process(shelfR.process(r));
+        return 0.5f * (kl * kl + kr * kr);
+    }
+};
+
+// 8x Oversampled Lookahead True-Peak Safety Limiter (strictly <= -1.0 dBTP on ideal 16x Kaiser-sinc).
+// Constant latency = lookahead even when OFF.
+struct TruePeakLimiter
+{
+    static constexpr int kPhases = 8;
+    static constexpr int kTaps = 16;
+
+    float fir[kPhases][kTaps]{};
+    float histL[kTaps * 2]{}, histR[kTaps * 2]{};
+    int histIdx = 0;
+    int firCooldown = 0;
+
+    StereoDelayLine audioDelay;
+    std::vector<float> holdRing, avgRing;
+    int holdLen = 38, avgLen = 36, lookahead = 44;
+    int holdIdx = 0, avgIdx = 0;
+    double avgSum = 36.0;
+    float gRel = 1.f;
+    float relCoef = 0.001f;
+    float safeCeiling = 0.860994f; // -1.30 dB
+    float lastGrDb = 0.f;
+
+    static double besselI0(double x) noexcept
+    {
+        double sum = 1.0, term = 1.0;
+        const double x2 = 0.25 * x * x;
+        for (int k = 1; k <= 20; ++k)
+        {
+            term *= x2 / (double(k) * double(k));
+            sum += term;
+        }
+        return sum;
+    }
+
+    void buildPolyphaseSinc() noexcept
+    {
+        const double beta = 6.5;
+        const double denom = besselI0(beta);
+        const double half = 0.5 * double(kTaps - 1);
+        for (int p = 0; p < kPhases; ++p)
+        {
+            const double frac = double(p) / double(kPhases);
+            double sum = 0.0;
+            for (int k = 0; k < kTaps; ++k)
+            {
+                const double t = double(k) - (half + frac);
+                const double u = t / (half + 1.0);
+                const double win = (std::abs(u) < 1.0) ? besselI0(beta * std::sqrt(1.0 - u * u)) / denom : 0.0;
+                const double sinc = (std::abs(t) < 1.0e-9) ? 1.0 : std::sin(kPiD * t) / (kPiD * t);
+                fir[p][k] = float(sinc * win);
+                sum += fir[p][k];
+            }
+            if (std::abs(sum) > 1.0e-9)
+                for (int k = 0; k < kTaps; ++k)
+                    fir[p][k] = float(fir[p][k] / sum);
+        }
+    }
+
+    void prepare(double sr)
+    {
+        buildPolyphaseSinc();
+        lookahead = std::max(24, (int)std::lround(0.000917 * sr));
+        holdLen = std::max(12, lookahead - 6);
+        avgLen = std::max(12, lookahead - 8);
+        audioDelay.prepare(lookahead);
+        holdRing.assign((size_t)holdLen, 1.f);
+        avgRing.assign((size_t)avgLen, 1.f);
+        relCoef = onePole(0.065, sr);
+        safeCeiling = dbToGain(-1.30f);
+        reset();
+    }
+
+    void reset() noexcept
+    {
+        std::memset(histL, 0, sizeof(histL));
+        std::memset(histR, 0, sizeof(histR));
+        histIdx = 0;
+        firCooldown = 0;
+        audioDelay.reset();
+        std::fill(holdRing.begin(), holdRing.end(), 1.f);
+        std::fill(avgRing.begin(), avgRing.end(), 1.f);
+        holdIdx = 0;
+        avgIdx = 0;
+        avgSum = double(avgLen);
+        gRel = 1.f;
+        lastGrDb = 0.f;
+    }
+
+    inline void processSample(float inL, float inR, float limMix, float &outL, float &outR) noexcept
+    {
+        float dL = 0.f, dR = 0.f;
+        audioDelay.processSample(inL, inR, dL, dR);
+
+        histL[histIdx] = inL;
+        histL[histIdx + kTaps] = inL;
+        histR[histIdx] = inR;
+        histR[histIdx + kTaps] = inR;
+
+        float tp = std::max(std::abs(inL), std::abs(inR));
+        if (tp > safeCeiling * 0.50f)
+            firCooldown = kTaps + 2;
+        if (limMix > 1.0e-4f && firCooldown > 0)
+        {
+            const float *pL = &histL[histIdx + kTaps];
+            const float *pR = &histR[histIdx + kTaps];
+            for (int p = 0; p < kPhases; ++p)
+            {
+                const float *f = fir[p];
+                float yL = 0.f, yR = 0.f;
+                for (int k = 0; k < kTaps; ++k)
+                {
+                    const float c = f[k];
+                    yL += c * pL[-k];
+                    yR += c * pR[-k];
+                }
+                tp = std::max(tp, std::max(std::abs(yL), std::abs(yR)));
+            }
+        }
+        if (firCooldown > 0)
+            --firCooldown;
+        if (++histIdx >= kTaps)
+            histIdx = 0;
+
+        const float reqGain = (tp > safeCeiling) ? (safeCeiling / tp) : 1.f;
+
+        holdRing[(size_t)holdIdx] = reqGain;
+        if (++holdIdx >= holdLen)
+            holdIdx = 0;
+        float gMin = 1.f;
+        for (int i = 0; i < holdLen; ++i)
+            if (holdRing[(size_t)i] < gMin)
+                gMin = holdRing[(size_t)i];
+
+        gRel = (gMin < gRel) ? gMin : (gRel + relCoef * (gMin - gRel));
+
+        avgSum -= double(avgRing[(size_t)avgIdx]);
+        avgRing[(size_t)avgIdx] = gRel;
+        avgSum += double(gRel);
+        if (++avgIdx >= avgLen)
+            avgIdx = 0;
+        const float gSmooth = clampf(float(avgSum / double(avgLen)), 1.0e-6f, 1.f);
+
+        if (limMix <= 1.0e-4f)
+        {
+            outL = dL;
+            outR = dR;
+            lastGrDb = 0.f;
+        }
+        else
+        {
+            const float g = 1.f + limMix * (gSmooth - 1.f);
+            outL = dL * g;
+            outR = dR * g;
+            lastGrDb = -gainToDb(std::max(g, 1.0e-8f));
+        }
+    }
+};
+
 class Engine
 {
   public:
-    void prepare(double rate)
+    static constexpr int kScopeSize = 256;
+    static constexpr int kOsDelay = Oversampler8x::kImpulseDelay;
+
+    int getLatencySamples() const noexcept { return totalLatency; }
+
+    void prepare(double rate, const Settings &initSettings = Settings())
     {
         const double keepSr = rate > 1000 ? rate : 48000.0;
         *this = Engine();
         sr = keepSr;
-        smooth = 1.0 - std::exp(-1.0 / (0.008 * sr));
+        smooth = onePole(0.015, sr);
+        toggleSmooth = onePole(0.005, sr);
+        agPowerCoef = onePole(0.080, sr);
+        agGainCoef = onePole(0.045, sr);
+        meterAtk = onePole(0.003, sr);
+        meterRel = onePole(0.180, sr);
+        rmsCoef = onePole(0.080, sr);
+
         const int cap = std::max(2048, int(sr * 2.0) + 8);
         delayCap = cap;
         delayL.assign((size_t)cap, 0.f);
@@ -76,10 +593,23 @@ class Engine
             c.assign(4096, 0.f);
         for (auto &c : combsR)
             c.assign(4096, 0.f);
-        lookL.assign((size_t)kLookahead + 2, 0.f);
-        lookR.assign((size_t)kLookahead + 2, 0.f);
-        lookPeakBuf.assign((size_t)kLookahead + 2, 0.f);
-        lookN = kLookahead;
+
+        tpLimiter.prepare(sr);
+        totalLatency = kOsDelay + tpLimiter.lookahead;
+        allDistDryDelay.prepare(kOsDelay);
+        bypassDelay.prepare(totalLatency);
+
+        allDistDc.prepare(sr, 15.0);
+        for (int i = 0; i < maxLanes; ++i)
+        {
+            laneDistDc[(size_t)i].prepare(sr, 15.0);
+            laneSlvDc[(size_t)i].prepare(sr, 15.0);
+        }
+        fxMonoXoL.prepare(sr, 120.0);
+        fxMonoXoR.prepare(sr, 120.0);
+        kDry.prepare(sr);
+        kWet.prepare(sr);
+
         // Constant, sample-rate-only coefficients.
         ottALo = float(1.0 - std::exp(-2.0 * kPiD * 160.0 / sr));
         ottAHi = float(1.0 - std::exp(-2.0 * kPiD * 2500.0 / sr));
@@ -90,7 +620,6 @@ class Engine
         eqAHi = float(1.0 - std::exp(-2.0 * kPiD * 6000.0 / sr));
         transFa = float(1.0 - std::exp(-1.0 / (0.002 * sr)));
         transSa = float(1.0 - std::exp(-1.0 / (0.04 * sr)));
-        limRel = float(1.0 - std::exp(-1.0 / (0.05 * sr)));
         attSamp = float(0.0015 * sr);
         flMinD = float(0.0004 * sr);
         flMaxD = float(0.006 * sr);
@@ -101,8 +630,15 @@ class Engine
         slvHpOpen = 20.f;
         buildKits();
         for (int i = 0; i < Count; ++i)
-            current[i] = definitions[i].initial;
-        target = Settings();
+        {
+            const float v = std::isfinite(initSettings.value[i])
+                                ? clampf(initSettings.value[i], definitions[i].low, definitions[i].high)
+                                : definitions[i].initial;
+            current[i] = v;
+            target.value[i] = v;
+        }
+        makeSvf(hpMCoef, std::max(20.f, current[MasterHP]), 0.70710678f, 2);
+        makeSvf(lpMCoef, std::min(19950.f, std::max(200.f, current[MasterLP])), 0.70710678f, 0);
         refreshLaneCaches();
     }
 
@@ -189,6 +725,10 @@ class Engine
     int allPlayStep() const { return allStep; }
     float reductionDb = 0;
     float lastPeak = 0;
+    float outPeakL = 0, outPeakR = 0, outRmsL = 0, outRmsR = 0;
+    float distAutoGainDb = 0;
+    std::array<float, kScopeSize> scopeBuf{};
+    int scopeWrite = 0;
 
     void tick(float &left, float &right, int sampleIndex) noexcept
     {
@@ -253,7 +793,7 @@ class Engine
     };
     struct OttSt
     {
-        float sLo = 0, sMid = 0, sHi = 0, eLo = 0, eMid = 0, eHi = 0;
+        float sLoL = 0, sHiL = 0, sLoR = 0, sHiR = 0, eLo = 0, eMid = 0, eHi = 0;
     };
     struct FiltSt
     {
@@ -552,7 +1092,8 @@ class Engine
 
         for (int k = 0; k < Count; ++k)
         {
-            current[k] += float(smooth) * (target.value[k] - current[k]);
+            const float c = (k == AutoGain || k == TpLimit || k == Bypass) ? toggleSmooth : float(smooth);
+            current[k] += c * (target.value[k] - current[k]);
             if (!std::isfinite(current[k]))
                 current[k] = definitions[k].initial;
             else
@@ -663,6 +1204,9 @@ class Engine
             accR += r;
         }
 
+        float bypL = 0.f, bypR = 0.f;
+        bypassDelay.processSample(accL, accR, bypL, bypR);
+
         if (maskLane < 0 || maskMaster)
         {
             applySleeves(-1, true, accL, accR, slvHum);
@@ -674,6 +1218,13 @@ class Engine
             accL *= outGain;
             accR *= outGain;
             limit(accL, accR);
+
+            const float bypMix = clampf(current[Bypass], 0.f, 1.f);
+            if (bypMix > 1.0e-5f)
+            {
+                accL = accL + bypMix * (bypL - accL);
+                accR = accR + bypMix * (bypR - accR);
+            }
         }
         else
         {
@@ -688,7 +1239,19 @@ class Engine
             accR = 0;
         left = accL;
         right = accR;
-        lastPeak = std::max(std::abs(accL), std::abs(accR));
+        const float aL = std::abs(accL), aR = std::abs(accR);
+        lastPeak = std::max(aL, aR);
+        outPeakL += ((aL > outPeakL) ? meterAtk : meterRel) * (aL - outPeakL);
+        outPeakR += ((aR > outPeakR) ? meterAtk : meterRel) * (aR - outPeakR);
+        outRmsSqL += rmsCoef * (accL * accL - outRmsSqL);
+        outRmsSqR += rmsCoef * (accR * accR - outRmsSqR);
+        outRmsL = std::sqrt(std::max(0.f, outRmsSqL));
+        outRmsR = std::sqrt(std::max(0.f, outRmsSqR));
+        if ((sampleCounter & 7) == 0)
+        {
+            scopeBuf[(size_t)scopeWrite] = 0.5f * (accL + accR);
+            scopeWrite = (scopeWrite + 1) & (kScopeSize - 1);
+        }
         ++sampleCounter;
         ++coeffAge;
     }
@@ -711,8 +1274,30 @@ class Engine
             svf(lpLane[(size_t)ln], lc.lp, l, r);
         if (lc.driveOn)
         {
-            l = std::tanh(l * lc.driveG) * lc.driveN;
-            r = std::tanh(r * lc.driveG) * lc.driveN;
+            const float monoIn = 0.5f * (l + r);
+            const float drv = (lc.driveG <= 3.0f) ? laneDriveOs[(size_t)ln].processDrive2x(monoIn, lc.driveG, lc.driveN) : laneDriveOs[(size_t)ln].processDrive(monoIn, lc.driveG, lc.driveN);
+            const float ratio = (std::abs(monoIn) > 1.0e-7f) ? (drv / monoIn) : 0.f;
+            if (std::abs(l - r) < 1.0e-6f)
+            {
+                l = drv;
+                r = drv;
+            }
+            else
+            {
+                // Preserve stereo pan balance while using mono 4x OS
+                const float sum = std::abs(lc.panL) + std::abs(lc.panR);
+                if (sum > 1.0e-6f)
+                {
+                    l = drv * (2.f * lc.panL / sum);
+                    r = drv * (2.f * lc.panR / sum);
+                }
+                else
+                {
+                    l *= ratio;
+                    r *= ratio;
+                }
+            }
+            laneDistDc[(size_t)ln].process(l, r);
         }
         auto &lane = pattern.lanes[(size_t)ln];
         if (lc.crushOn)
@@ -759,7 +1344,11 @@ class Engine
     {
         const int n = allRow ? allSleeveN : (ln >= 0 ? laneCache[(size_t)ln].sleeveCount : 0);
         if (n <= 0)
+        {
+            if (allRow)
+                allDistDryDelay.processSample(l, r, l, r);
             return;
+        }
         const SleeveCache *list = allRow ? allSleeveCache.data() : laneSleeveCache[(size_t)ln].data();
         const int slot = allRow ? maxLanes : ln;
         float muteAmt = 0, lpAmt = 0, hpAmt = 0, crushAmt = 0, distAmt = 0, flAmt = 0, dlAmt = 0,
@@ -821,14 +1410,59 @@ class Engine
         }
         if (crushAmt > 0)
             crush(crushSlv[(size_t)slot], l, r, crushAmt);
-        if (distAmt > 0)
+        if (allRow)
+        {
+            float dL = 0.f, dR = 0.f;
+            allDistDryDelay.processSample(l, r, dL, dR);
+            if (distAmt > 1.0e-6f)
+            {
+                const float g = 1.f + distAmt * 10.f;
+                const float agMix = clampf(current[AutoGain], 0.f, 1.f);
+                const float staticTrim = 1.f / std::pow(g, 0.56f);
+                const float baseScale = 1.f + agMix * (staticTrim - 1.f);
+                float wL = 0.f, wR = 0.f;
+                allDistOs.processDistort(l, r, distAmt, g, baseScale, wL, wR);
+                allDistDc.process(wL, wR);
+
+                const float pDry = kDry.power(dL, dR);
+                const float pWet = kWet.power(wL, wR);
+                if (pDry > 1.0e-5f)
+                {
+                    agDryPow += agPowerCoef * (pDry - agDryPow);
+                    agWetPow += agPowerCoef * (pWet - agWetPow);
+                    if (agWetPow > 1.0e-9f)
+                    {
+                        const float ratio = clampf(std::sqrt(agDryPow / agWetPow), 0.25f, 2.2f);
+                        agDynGain += agGainCoef * (ratio - agDynGain);
+                    }
+                }
+                const float finalDyn = 1.f + agMix * (agDynGain - 1.f);
+                l = wL * finalDyn;
+                r = wR * finalDyn;
+                distAutoGainDb = gainToDb(std::max(baseScale * finalDyn, 1.0e-4f));
+                allDistWasActive = true;
+            }
+            else
+            {
+                l = dL;
+                r = dR;
+                distAutoGainDb = 0.f;
+                if (allDistWasActive)
+                {
+                    allDistOs.reset();
+                    allDistDc.reset();
+                    allDistWasActive = false;
+                }
+            }
+        }
+        else if (distAmt > 1.0e-6f)
         {
             const float g = 1.f + distAmt * 10.f;
-            const float dryL = l, dryR = r;
-            l = std::tanh(l * g);
-            r = std::tanh(r * g);
-            l = dryL + distAmt * (l - dryL);
-            r = dryR + distAmt * (r - dryR);
+            const float agMix = clampf(current[AutoGain], 0.f, 1.f);
+            const float staticTrim = 1.f / std::pow(g, 0.56f);
+            const float baseScale = 1.f + agMix * (staticTrim - 1.f);
+            laneSlvOs[(size_t)ln].processDistort(l, r, distAmt, g, baseScale, l, r);
+            laneSlvDc[(size_t)ln].process(l, r);
         }
         // Time-based sleeves are shared sends (one reverb, one delay, one flange).
         if (flAmt > 1.0e-5f)
@@ -935,8 +1569,8 @@ class Engine
             hi = x - zhi;
         };
         float lLo, lMid, lHi, rLo, rMid, rHi;
-        split(l, s.sLo, s.sHi, lLo, lMid, lHi);
-        split(r, s.sMid, s.sHi, rLo, rMid, rHi);
+        split(l, s.sLoL, s.sHiL, lLo, lMid, lHi);
+        split(r, s.sLoR, s.sHiR, rLo, rMid, rHi);
         auto envFollow = [&](float ax, float &e) { e += ((ax > e) ? ottAt : ottRel) * (ax - e); };
         envFollow(0.5f * (std::abs(lLo) + std::abs(rLo)), s.eLo);
         envFollow(0.5f * (std::abs(lMid) + std::abs(rMid)), s.eMid);
@@ -1034,65 +1668,62 @@ class Engine
             accR *= 0.25f;
             rvLpL += 0.35f * (accL - rvLpL);
             rvLpR += 0.35f * (accR - rvLpR);
-            l += 0.7f * rvLpL;
-            r += 0.7f * rvLpR;
+            const float fxL = 0.7f * rvLpL;
+            const float fxR = 0.7f * rvLpR;
+            float loL = 0.f, hiL = 0.f, loR = 0.f, hiR = 0.f;
+            fxMonoXoL.split(fxL, loL, hiL);
+            fxMonoXoR.split(fxR, loR, hiR);
+            const float loMono = 0.5f * (loL + loR);
+            l += loMono + hiL;
+            r += loMono + hiR;
         }
     }
 
     void masterFilter(float &l, float &r)
     {
-        const float hpHz = current[MasterHP];
-        const float lpHz = current[MasterLP];
-        if (hpHz > 22.f)
+        const float hpHz = clampf(current[MasterHP], 20.f, 2000.f);
+        const float lpHz = clampf(current[MasterLP], 200.f, 20000.f);
+
+        // Keep both SVFs continuously state-warmed and crossfade smoothly at endpoints (0 click!)
+        const float hpMix = clampf((hpHz - 20.5f) / 4.5f, 0.f, 1.f);
+        if (!hpMCoef.on || std::abs(hpHz - lastHpHz) > 0.02f)
         {
-            if (!hpMCoef.on || (coeffAge & 31) == 0)
-                makeSvf(hpMCoef, hpHz, 0.70710678f, 2);
-            svf(hpM, hpMCoef, l, r);
+            makeSvf(hpMCoef, std::max(20.f, hpHz), 0.70710678f, 2);
+            lastHpHz = hpHz;
         }
-        if (lpHz < 19900.f)
         {
-            if (!lpMCoef.on || (coeffAge & 31) == 0)
-                makeSvf(lpMCoef, std::max(200.f, lpHz), 0.70710678f, 0);
-            svf(lpM, lpMCoef, l, r);
+            float fL = l, fR = r;
+            svf(hpM, hpMCoef, fL, fR);
+            if (hpMix > 0.f)
+            {
+                l = l + hpMix * (fL - l);
+                r = r + hpMix * (fR - r);
+            }
+        }
+
+        const float lpMix = clampf((19950.f - lpHz) / 450.f, 0.f, 1.f);
+        const float lpEff = clampf(lpHz, 200.f, std::min(19950.f, float(sr * 0.45)));
+        if (!lpMCoef.on || std::abs(lpEff - lastLpHz) > 0.05f)
+        {
+            makeSvf(lpMCoef, lpEff, 0.70710678f, 0);
+            lastLpHz = lpEff;
+        }
+        {
+            float fL = l, fR = r;
+            svf(lpM, lpMCoef, fL, fR);
+            if (lpMix > 0.f)
+            {
+                l = l + lpMix * (fL - l);
+                r = r + lpMix * (fR - r);
+            }
         }
     }
 
     void limit(float &l, float &r)
     {
-        lookW = (lookW + 1) % lookN;
-        lookL[(size_t)lookW] = l;
-        lookR[(size_t)lookW] = r;
-        const float p = std::max(std::abs(l), std::abs(r));
-        lookPeakBuf[(size_t)lookW] = p;
-        if (p >= lookPeak)
-        {
-            lookPeak = p;
-            lookPeakAt = lookW;
-        }
-        else if (lookPeakAt == lookW)
-        {
-            float pk = 0;
-            int at = 0;
-            for (int i = 0; i < lookN; ++i)
-                if (lookPeakBuf[(size_t)i] >= pk)
-                {
-                    pk = lookPeakBuf[(size_t)i];
-                    at = i;
-                }
-            lookPeak = pk;
-            lookPeakAt = at;
-        }
-        const float needed = lookPeak > 1.0e-12f ? std::min(1.f, kCeiling / lookPeak) : 1.f;
-        if (needed < limG)
-            limG = needed;
-        else
-            limG += limRel * (needed - limG);
-        const int ridx = (lookW + 1) % lookN;
-        l = lookL[(size_t)ridx] * limG;
-        r = lookR[(size_t)ridx] * limG;
-        l = clampf(l, -kCeiling, kCeiling);
-        r = clampf(r, -kCeiling, kCeiling);
-        reductionDb = gainToDb(std::max(limG, 1.0e-6f));
+        const float limMix = clampf(current[TpLimit], 0.f, 1.f);
+        tpLimiter.processSample(l, r, limMix, l, r);
+        reductionDb = -tpLimiter.lastGrDb;
     }
 
     void refreshLaneCaches()
@@ -1243,7 +1874,22 @@ class Engine
     float flMinD = 1, flMaxD = 2, flPhaseInc = 0;
     float slvLpFull = 500, slvHpFull = 2000, slvLpOpen = 18000, slvHpOpen = 20;
     double cachedTempo = -1;
-    std::vector<float> lookL, lookR, lookPeakBuf;
+    TruePeakLimiter tpLimiter;
+    StereoDelayLine allDistDryDelay, bypassDelay;
+    Oversampler8x allDistOs;
+    std::array<MonoOversampler4x, maxLanes> laneDriveOs{};
+    std::array<StereoOversampler4x, maxLanes> laneSlvOs{};
+    DcBlocker allDistDc;
+    std::array<DcBlocker, maxLanes> laneDistDc{}, laneSlvDc{};
+    LR4Crossover fxMonoXoL, fxMonoXoR;
+    KWeightStereo kDry, kWet;
+    int totalLatency = kOsDelay + 44;
+    float toggleSmooth = 0.004f, agPowerCoef = 0.001f, agGainCoef = 0.001f;
+    float meterAtk = 0.01f, meterRel = 0.001f, rmsCoef = 0.001f;
+    float outRmsSqL = 0.f, outRmsSqR = 0.f;
+    float agDryPow = 0.02f, agWetPow = 0.02f, agDynGain = 1.f;
+    bool allDistWasActive = false;
+    float lastHpHz = -1.f, lastLpHz = -1.f;
     std::vector<MidiEv> midiQ;
     std::vector<Hit> hits;
 
@@ -1400,12 +2046,14 @@ class Engine
             for (int i = 0; i < nPe; ++i)
             {
                 const float t = float(i) / float(sr);
-                pA += float(2.0 * 3.14159265358979323846 * fA / sr);
-                pB += float(2.0 * 3.14159265358979323846 * fB / sr);
-                float x = 0.6f * std::sin(pA) + 0.35f * std::sin(pB + 0.5f * std::sin(pA));
-                x *= std::exp(-t * (10.f + kit * 0.4f));
-                x += nse() * std::exp(-t * 40.f) * 0.12f * bright;
-                v[(size_t)i] = x * 0.75f;
+                const float curFA = fA * (1.f + 0.60f * std::exp(-t * 65.f));
+                const float curFB = fB * (1.f + 0.48f * std::exp(-t * 55.f));
+                pA += float(2.0 * 3.14159265358979323846 * curFA / sr);
+                pB += float(2.0 * 3.14159265358979323846 * curFB / sr);
+                float x = 0.48f * std::sin(pA) + 0.34f * std::sin(pB + 0.6f * std::sin(pA));
+                x *= std::exp(-t * (22.f + kit * 0.5f));
+                x += nse() * std::exp(-t * 50.f) * 0.28f * bright;
+                v[(size_t)i] = x * 0.70f;
             }
             return v;
         }

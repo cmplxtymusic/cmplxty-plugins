@@ -1,10 +1,28 @@
 #include "PluginEditor.h"
 #include <BinaryData.h>
+#include <algorithm>
+#include <cmath>
 
 namespace
 {
-const juce::Colour bg(0xff101010), panel(0xff191919), line(0xff4a4a4a), dim(0xff777777),
-    accent(0xffe8e8e8), playCol(0xffc8c8c8);
+// CMPLXTY Monochrome House Palette (obsidian / silver, zero colour)
+inline juce::Colour kBg() { return juce::Colour(0xff0b0b0c); }
+inline juce::Colour kSurface() { return juce::Colour(0xff141416); }
+inline juce::Colour kSurfaceHi() { return juce::Colour(0xff1c1c20); }
+inline juce::Colour kWell() { return juce::Colour(0xff0e0e10); }
+inline juce::Colour kBorder() { return juce::Colour(0xff2c2c30); }
+inline juce::Colour kBorderHi() { return juce::Colour(0xff5a5a62); }
+inline juce::Colour kInk() { return juce::Colour(0xffefeff2); }
+inline juce::Colour kMuted() { return juce::Colour(0xff8e8e96); }
+inline juce::Colour kDim() { return juce::Colour(0xff4c4c52); }
+const juce::Colour bg = kBg(), panel = kSurface(), line = kBorder(), dim = kMuted(),
+    accent = kInk(), playCol = juce::Colour(0xffc8c8cc);
+
+float linToMeterNorm(float lin)
+{
+    const float db = 20.f * std::log10(std::max(lin, 1.0e-5f));
+    return juce::jlimit(0.f, 1.f, (db + 60.f) / 66.f); // -60 dB .. +6 dB
+}
 const juce::Colour sleeveFill[8] = { juce::Colour(0xaa1a1a1a), juce::Colour(0xaa2a2a2a), juce::Colour(0xaa333333),
                                      juce::Colour(0xaa3d3d3d), juce::Colour(0xaa2e2e2e), juce::Colour(0xaa262626),
                                      juce::Colour(0xaa303030), juce::Colour(0xaa383838) };
@@ -27,45 +45,127 @@ SmotherLook::SmotherLook()
 {
     face = juce::Typeface::createSystemTypefaceFor(BinaryData::BarlowRegular_ttf, BinaryData::BarlowRegular_ttfSize);
     bold = juce::Typeface::createSystemTypefaceFor(BinaryData::BarlowSemiBold_ttf, BinaryData::BarlowSemiBold_ttfSize);
-    setColour(juce::Slider::textBoxTextColourId, juce::Colours::white);
+    setDefaultSansSerifTypeface(face);
+    setColour(juce::ResizableWindow::backgroundColourId, kBg());
+    setColour(juce::Slider::textBoxTextColourId, kInk());
     setColour(juce::Slider::textBoxOutlineColourId, juce::Colours::transparentBlack);
-    setColour(juce::Slider::textBoxBackgroundColourId, juce::Colour(0xff181818));
-    setColour(juce::Slider::trackColourId, juce::Colour(0xffbbbbbb));
-    setColour(juce::Slider::thumbColourId, juce::Colours::white);
-    setColour(juce::ComboBox::backgroundColourId, juce::Colour(0xff191919));
-    setColour(juce::ComboBox::outlineColourId, juce::Colour(0xff555555));
-    setColour(juce::ComboBox::textColourId, juce::Colours::white);
-    setColour(juce::ComboBox::arrowColourId, juce::Colours::white);
-    setColour(juce::TextButton::buttonColourId, juce::Colour(0xff222222));
-    setColour(juce::TextButton::buttonOnColourId, juce::Colour(0xff3a3a3a));
-    setColour(juce::TextButton::textColourOffId, juce::Colours::white);
-    setColour(juce::TextButton::textColourOnId, juce::Colours::white);
-    setColour(juce::PopupMenu::backgroundColourId, juce::Colour(0xff191919));
-    setColour(juce::PopupMenu::textColourId, juce::Colours::white);
-    setColour(juce::PopupMenu::highlightedBackgroundColourId, juce::Colour(0xff333333));
-    setColour(juce::Label::textColourId, juce::Colours::white);
-    setColour(juce::ToggleButton::textColourId, juce::Colours::white);
-    setColour(juce::ToggleButton::tickColourId, juce::Colours::white);
-    setColour(juce::ToggleButton::tickDisabledColourId, juce::Colour(0xff666666));
+    setColour(juce::Slider::textBoxBackgroundColourId, juce::Colours::transparentBlack);
+    setColour(juce::Slider::trackColourId, kMuted());
+    setColour(juce::Slider::thumbColourId, kInk());
+    setColour(juce::ComboBox::backgroundColourId, kSurfaceHi());
+    setColour(juce::ComboBox::outlineColourId, kBorder());
+    setColour(juce::ComboBox::textColourId, kInk());
+    setColour(juce::ComboBox::arrowColourId, kMuted());
+    setColour(juce::TextButton::buttonColourId, kSurfaceHi());
+    setColour(juce::TextButton::buttonOnColourId, kInk());
+    setColour(juce::TextButton::textColourOffId, kInk());
+    setColour(juce::TextButton::textColourOnId, kBg());
+    setColour(juce::PopupMenu::backgroundColourId, kSurface());
+    setColour(juce::PopupMenu::textColourId, kInk());
+    setColour(juce::PopupMenu::highlightedBackgroundColourId, juce::Colour(0xff2c2c32));
+    setColour(juce::PopupMenu::highlightedTextColourId, juce::Colours::white);
+    setColour(juce::Label::textColourId, kMuted());
+    setColour(juce::ToggleButton::textColourId, kInk());
+    setColour(juce::ToggleButton::tickColourId, kInk());
+    setColour(juce::ToggleButton::tickDisabledColourId, kDim());
 }
-juce::Font SmotherLook::getLabelFont(juce::Label &) { return fontOf(face, 11); }
+juce::Font SmotherLook::getLabelFont(juce::Label &) { return fontOf(bold, 10.5f); }
 juce::Font SmotherLook::getComboBoxFont(juce::ComboBox &) { return fontOf(face, 12); }
 juce::Font SmotherLook::getTextButtonFont(juce::TextButton &, int) { return fontOf(bold, 11); }
 juce::Font SmotherLook::getPopupMenuFont() { return fontOf(face, 13); }
+
 void SmotherLook::drawRotarySlider(juce::Graphics &g, int x, int y, int w, int h, float pos, float a0, float a1,
-                                   juce::Slider &)
+                                   juce::Slider &s)
 {
-    const auto c = juce::Point<float>(x + w * 0.5f, y + h * 0.5f);
-    const float r = juce::jmin(w, h) * 0.42f;
-    g.setColour(juce::Colour(0xff262626));
-    g.fillEllipse(c.x - r, c.y - r, r * 2, r * 2);
-    juce::Path p;
-    p.addCentredArc(c.x, c.y, r - 2, r - 2, 0, a0, a0 + (a1 - a0) * pos, true);
-    g.setColour(juce::Colour(0xff555555));
-    g.strokePath(p, juce::PathStrokeType(2.2f));
+    auto bb = juce::Rectangle<float>((float)x, (float)y, (float)w, (float)h).reduced(4.f);
+    const float radius = std::max(6.f, std::min(bb.getWidth(), bb.getHeight()) * 0.5f);
+    const auto c = bb.getCentre();
+    const bool enabled = s.isEnabled();
+    g.setColour(kWell());
+    g.fillEllipse(c.x - radius + 2.f, c.y - radius + 2.f, 2.f * (radius - 2.f), 2.f * (radius - 2.f));
+    g.setColour(kBorder());
+    g.drawEllipse(c.x - radius + 2.f, c.y - radius + 2.f, 2.f * (radius - 2.f), 2.f * (radius - 2.f), 1.f);
+    juce::Path track;
+    track.addCentredArc(c.x, c.y, radius - 0.5f, radius - 0.5f, 0.f, a0, a1, true);
+    g.setColour(juce::Colour(0xff2e2e34));
+    g.strokePath(track, juce::PathStrokeType(2.f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
     const float ang = a0 + (a1 - a0) * pos;
+    juce::Path arc;
+    if (s.getMinimum() < 0.0 && s.getMaximum() > 0.0)
+    {
+        const float mid = a0 + (a1 - a0) * (float)s.valueToProportionOfLength(0.0);
+        arc.addCentredArc(c.x, c.y, radius - 0.5f, radius - 0.5f, 0.f, std::min(mid, ang), std::max(mid, ang), true);
+    }
+    else
+        arc.addCentredArc(c.x, c.y, radius - 0.5f, radius - 0.5f, 0.f, a0, ang, true);
+    g.setColour(enabled ? kInk() : kDim());
+    g.strokePath(arc, juce::PathStrokeType(2.3f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+    g.setColour(enabled ? juce::Colours::white : kDim());
+    g.drawLine(c.x + std::sin(ang) * radius * 0.34f, c.y - std::cos(ang) * radius * 0.34f,
+               c.x + std::sin(ang) * radius * 0.78f, c.y - std::cos(ang) * radius * 0.78f, 2.f);
+}
+
+void SmotherLook::drawLinearSlider(juce::Graphics &g, int x, int y, int w, int h, float sliderPos, float, float,
+                                   juce::Slider::SliderStyle, juce::Slider &)
+{
+    const float cy = (float)y + (float)h * 0.5f;
+    g.setColour(kBorder());
+    g.fillRoundedRectangle((float)x, cy - 2.f, (float)w, 4.f, 2.f);
+    g.setColour(kInk());
+    g.fillRoundedRectangle((float)x, cy - 2.f, std::max(0.f, sliderPos - (float)x), 4.f, 2.f);
     g.setColour(juce::Colours::white);
-    g.drawLine(c.x, c.y, c.x + std::cos(ang) * (r - 4), c.y + std::sin(ang) * (r - 4), 1.6f);
+    g.fillEllipse(sliderPos - 4.5f, cy - 4.5f, 9.f, 9.f);
+}
+
+void SmotherLook::drawToggleButton(juce::Graphics &g, juce::ToggleButton &b, bool over, bool down)
+{
+    auto r = b.getLocalBounds().toFloat().reduced(0.5f);
+    const bool on = b.getToggleState();
+    if (on)
+        g.setColour(down ? juce::Colour(0xffd0d0d6) : (over ? juce::Colours::white : kInk()));
+    else
+        g.setColour(down ? kSurfaceHi() : (over ? juce::Colour(0xff1e1e22) : kWell()));
+    g.fillRoundedRectangle(r, 3.f);
+    g.setColour(on ? kInk() : (over ? kBorderHi() : kBorder()));
+    g.drawRoundedRectangle(r, 3.f, 1.f);
+    // small square indicator
+    const float sq = 8.f;
+    auto box = juce::Rectangle<float>(r.getX() + 7.f, r.getCentreY() - sq * 0.5f, sq, sq);
+    g.setColour(on ? kBg() : kMuted());
+    if (on)
+        g.fillRect(box);
+    else
+        g.drawRect(box, 1.f);
+    g.setColour(on ? kBg() : kMuted());
+    g.setFont(fontOf(bold, 11.f));
+    g.drawText(b.getButtonText(), b.getLocalBounds().withTrimmedLeft(14), juce::Justification::centred, false);
+}
+
+void SmotherLook::drawButtonBackground(juce::Graphics &g, juce::Button &b, const juce::Colour &, bool over, bool down)
+{
+    auto r = b.getLocalBounds().toFloat().reduced(0.5f);
+    const bool on = b.getToggleState();
+    if (on)
+        g.setColour(down ? juce::Colour(0xffd0d0d6) : kInk());
+    else
+        g.setColour(down ? juce::Colour(0xff2c2c32) : (over ? juce::Colour(0xff24242a) : kSurfaceHi()));
+    g.fillRoundedRectangle(r, 3.f);
+    g.setColour(on ? kInk() : (over ? kBorderHi() : kBorder()));
+    g.drawRoundedRectangle(r, 3.f, 1.f);
+}
+
+void SmotherLook::drawComboBox(juce::Graphics &g, int w, int h, bool, int, int, int, int, juce::ComboBox &)
+{
+    auto r = juce::Rectangle<float>(0.5f, 0.5f, (float)w - 1.f, (float)h - 1.f);
+    g.setColour(kSurfaceHi());
+    g.fillRoundedRectangle(r, 3.f);
+    g.setColour(kBorder());
+    g.drawRoundedRectangle(r, 3.f, 1.f);
+    juce::Path pth;
+    const float cx = (float)w - 13.f, cy = (float)h * 0.5f;
+    pth.addTriangle(cx - 4.f, cy - 2.f, cx + 4.f, cy - 2.f, cx, cy + 3.f);
+    g.setColour(kMuted());
+    g.fillPath(pth);
 }
 
 GridView::GridView(SmotherProcessor &p) : proc(p) { setOpaque(false); }
@@ -97,7 +197,7 @@ void GridView::paint(juce::Graphics &g)
     auto paintRow = [&](int visual, const juce::String &name, int length, int play, bool isAll,
                         const smother::Lane *ln) {
         auto rb = rowBounds(visual);
-        g.setColour(visual % 2 ? juce::Colour(0xff161616) : juce::Colour(0xff141414));
+        g.setColour(visual % 2 ? juce::Colour(0xff121214) : juce::Colour(0xff0f0f11));
         g.fillRect(rb);
         g.setColour(line);
         g.drawHorizontalLine(rb.getBottom() - 1, (float)rb.getX(), (float)rb.getRight());
@@ -120,7 +220,7 @@ void GridView::paint(juce::Graphics &g)
         {
             auto c = stepCell(visual, s, cols);
             const bool beat = (s % 4) == 0;
-            g.setColour(beat ? juce::Colour(0xff222222) : juce::Colour(0xff1c1c1c));
+            g.setColour(beat ? juce::Colour(0xff1e1e22) : juce::Colour(0xff18181b));
             g.fillRect(c);
             if (!isAll && ln != nullptr)
             {
@@ -138,7 +238,7 @@ void GridView::paint(juce::Graphics &g)
                 g.setColour(playCol.withAlpha(0.28f));
                 g.fillRect(c);
             }
-            g.setColour(juce::Colour(0xff2a2a2a));
+            g.setColour(juce::Colour(0xff2c2c30));
             g.drawRect(c, 1);
         }
     };
@@ -459,7 +559,7 @@ void GridView::mouseDoubleClick(const juce::MouseEvent &e)
 DragChip::DragChip(SmotherProcessor &p, bool m) : proc(p), midi(m) { setMouseCursor(juce::MouseCursor::DraggingHandCursor); }
 void DragChip::paint(juce::Graphics &g)
 {
-    g.setColour(juce::Colour(0xff222222));
+    g.setColour(juce::Colour(0xff1c1c20));
     g.fillRoundedRectangle(getLocalBounds().toFloat(), 3.f);
     g.setColour(midi ? juce::Colour(0xffb0b0b0) : juce::Colour(0xffd0d0d0));
     g.drawRoundedRectangle(getLocalBounds().toFloat().reduced(0.5f), 3.f, 1.f);
@@ -484,7 +584,7 @@ void DragChip::mouseDrag(const juce::MouseEvent &e)
 SampleDrop::SampleDrop(SmotherProcessor &p) : proc(p) {}
 void SampleDrop::paint(juce::Graphics &g)
 {
-    g.setColour(hover ? juce::Colour(0xff2a2a2a) : juce::Colour(0xff1c1c1c));
+    g.setColour(hover ? juce::Colour(0xff24242a) : juce::Colour(0xff0e0e10));
     g.fillRoundedRectangle(getLocalBounds().toFloat(), 3.f);
     g.setColour(line);
     g.drawRoundedRectangle(getLocalBounds().toFloat().reduced(0.5f), 3.f, 1.f);
@@ -493,7 +593,7 @@ void SampleDrop::paint(juce::Graphics &g)
     const auto &lane = pat.lanes[(size_t)ln];
     g.setColour(juce::Colours::white);
     g.setFont(11.f);
-    const juce::String t = lane.hasUser ? juce::String(lane.userName) : "DROP SAMPLE  (WAV / AIFF / FLAC)";
+    const juce::String t = lane.hasUser ? juce::String(lane.userName) : "DROP SAMPLE (WAV)";
     g.drawText(t, getLocalBounds().reduced(6, 0), juce::Justification::centredLeft);
 }
 void SampleDrop::mouseDown(const juce::MouseEvent &)
@@ -530,9 +630,9 @@ SmotherEditor::SmotherEditor(SmotherProcessor &p)
     : AudioProcessorEditor(&p), proc(p), grid(p), midiChip(p, true), wavChip(p, false), drop(p)
 {
     setLookAndFeel(&look);
-    setSize(1180, 740);
+    setSize(1280, 820);
     setResizable(true, true);
-    setResizeLimits(980, 620, 1800, 1200);
+    setResizeLimits(1120, 760, 1900, 1300);
     for (int i = 0; i < smother::Count; ++i)
     {
         const auto &d = smother::definitions[i];
@@ -709,6 +809,22 @@ SmotherEditor::SmotherEditor(SmotherProcessor &p)
     mute.onClick = [this] { writeInspector(); };
     solo.onClick = [this] { writeInspector(); };
 
+    auto setupToggle = [this](juce::ToggleButton &b, const char *id, std::unique_ptr<BA> &att) {
+        b.setWantsKeyboardFocus(false);
+        addAndMakeVisible(b);
+        att = std::make_unique<BA>(proc.state, id, b);
+    };
+    setupToggle(autoGainBtn, "autogain", autoGainAtt);
+    setupToggle(tpLimitBtn, "tp_limit", tpLimitAtt);
+    setupToggle(bypassBtn, "bypass", bypassAtt);
+    // The new 1.1.0 choice params are driven by the toggle pills, not combo boxes.
+    for (int id : { (int)smother::AutoGain, (int)smother::TpLimit, (int)smother::Bypass })
+    {
+        boxes[(size_t)id].setVisible(false);
+        labels[(size_t)id].setVisible(false);
+    }
+    status.setColour(juce::Label::textColourId, juce::Colour(0xff8e8e96));
+
     syncInspector();
     startTimerHz(30);
 }
@@ -727,53 +843,93 @@ void SmotherEditor::layoutKnob(juce::Slider &s, juce::Label &l, juce::Rectangle<
 
 void SmotherEditor::resized()
 {
-    auto r = getLocalBounds().reduced(8);
-    auto top = r.removeFromTop(54);
-    auto brand = top.removeFromLeft(200);
-    juce::ignoreUnused(brand);
-    presets.setBounds(top.removeFromLeft(200).reduced(4, 10));
-    save.setBounds(top.removeFromLeft(64).reduced(2, 12));
-    load.setBounds(top.removeFromLeft(64).reduced(2, 12));
-    // Global knobs / choices
-    auto *kitBox = &boxes[smother::Kit];
-    kitBox->setBounds(top.removeFromLeft(110).reduced(2, 12));
-    labels[smother::Kit].setBounds(kitBox->getBounds().translated(0, -16).withHeight(14));
-    auto *seqBox = &boxes[smother::Seq];
-    seqBox->setBounds(top.removeFromLeft(70).reduced(2, 12));
-    labels[smother::Seq].setBounds(seqBox->getBounds().translated(0, -16).withHeight(14));
-    auto placeG = [&](int id, int w) {
-        auto cell = top.removeFromLeft(w);
-        labels[(size_t)id].setBounds(cell.removeFromTop(14));
-        knobs[(size_t)id].setBounds(cell);
-    };
-    placeG(smother::Swing, 64);
-    placeG(smother::Human, 64);
-    placeG(smother::SleeveHuman, 64);
-    placeG(smother::MasterHP, 64);
-    placeG(smother::MasterLP, 64);
-    placeG(smother::MasterOTT, 64);
-    placeG(smother::Output, 64);
-    addLane.setBounds(top.removeFromLeft(72).reduced(2, 12));
-    remLane.setBounds(top.removeFromLeft(72).reduced(2, 12));
+    const int W = getWidth(), H = getHeight();
+    headerRect = { 0, 0, W, 50 };
 
-    auto bot = r.removeFromBottom(48);
-    midiChip.setBounds(bot.removeFromRight(100).reduced(4, 10));
-    wavChip.setBounds(bot.removeFromRight(100).reduced(4, 10));
-    stepMode.setBounds(bot.removeFromLeft(80).reduced(2, 10));
-    sleeveMode.setBounds(bot.removeFromLeft(90).reduced(2, 10));
-    status.setBounds(bot.reduced(8, 8));
+    // Header: brand (left 190) ... preset / save / load ... toggles (right)
+    presets.setBounds(200, 12, 210, 26);
+    save.setBounds(418, 12, 58, 26);
+    load.setBounds(480, 12, 58, 26);
 
-    auto right = r.removeFromRight(280).reduced(4, 2);
-    laneTitle.setBounds(right.removeFromTop(18));
+    int rx = W - 14;
+    bypassBtn.setBounds(rx - 84, 12, 84, 26);
+    rx -= 92;
+    tpLimitBtn.setBounds(rx - 140, 12, 140, 26);
+    rx -= 148;
+    autoGainBtn.setBounds(rx - 104, 12, 104, 26);
+
+    // Bottom status strip
+    statusRect = { 10, H - 38, W - 20, 28 };
+    auto bot = statusRect;
+    midiChip.setBounds(bot.removeFromRight(104).reduced(2, 3));
+    wavChip.setBounds(bot.removeFromRight(104).reduced(2, 3));
+    stepMode.setBounds(bot.removeFromLeft(78).reduced(2, 3));
+    sleeveMode.setBounds(bot.removeFromLeft(88).reduced(2, 3));
+    status.setBounds(bot.reduced(10, 2));
+
+    // Telemetry strip: scope + output meters
+    const int telTop = statusRect.getY() - 8 - 118;
+    meterCard = { W - 10 - 250, telTop, 250, 118 };
+    scopeCard = { 10, telTop, meterCard.getX() - 8 - 10, 118 };
+
+    // Master card
+    masterCard = { 10, 58, W - 20, 104 };
+
+    // Middle: grid + inspector
+    const int midTop = masterCard.getBottom() + 8;
+    const int midBot = telTop - 8;
+    const int inspW = 306;
+    laneCard = { W - 10 - inspW, midTop, inspW, 0 };
+    gridCard = { 10, midTop, laneCard.getX() - 8 - 10, midBot - midTop };
+
+    // ---- Master card controls
+    {
+        auto inner = masterCard.reduced(12, 0).withTrimmedTop(32).withTrimmedBottom(5);
+        auto *kitBox = &boxes[smother::Kit];
+        auto *seqBox = &boxes[smother::Seq];
+        auto kitCell = inner.removeFromLeft(110);
+        labels[smother::Kit].setBounds(kitCell.removeFromTop(14));
+        kitBox->setBounds(kitCell.withSizeKeepingCentre(kitCell.getWidth() - 6, 26));
+        auto seqCell = inner.removeFromLeft(80);
+        labels[smother::Seq].setBounds(seqCell.removeFromTop(14));
+        seqBox->setBounds(seqCell.withSizeKeepingCentre(seqCell.getWidth() - 6, 26));
+        inner.removeFromLeft(8);
+        auto laneBtns = inner.removeFromRight(150);
+        addLane.setBounds(laneBtns.removeFromLeft(75).withSizeKeepingCentre(70, 26));
+        remLane.setBounds(laneBtns.withSizeKeepingCentre(70, 26));
+        inner.removeFromRight(8);
+        const int ids[] = { smother::Swing, smother::Human, smother::SleeveHuman, smother::MasterHP,
+                            smother::MasterLP, smother::MasterOTT, smother::Output };
+        const int cw = inner.getWidth() / 7;
+        for (int id : ids)
+        {
+            auto cell = inner.removeFromLeft(cw);
+            labels[(size_t)id].setBounds(cell.removeFromTop(13));
+            auto kb = cell;
+            knobs[(size_t)id].setTextBoxStyle(juce::Slider::TextBoxBelow, false, 52, 13);
+            const int ks = std::min(kb.getHeight(), 58);
+            knobs[(size_t)id].setBounds(kb.withSizeKeepingCentre(std::min(kb.getWidth() - 2, 76), ks));
+        }
+    }
+
+    // ---- Inspector (right column), split into LANE card + SLEEVE card
+    const int laneH = (midBot - midTop) - 8 - 150;
+    laneCard = laneCard.withHeight(std::max(300, laneH));
+    sleeveCard = { laneCard.getX(), laneCard.getBottom() + 8, inspW, midBot - laneCard.getBottom() - 8 };
+
+    auto right = laneCard.reduced(10, 0).withTrimmedTop(34);
+    laneTitle.setBounds(laneCard.getX() + 120, laneCard.getY() + 8, laneCard.getWidth() - 132, 18);
+    laneTitle.setJustificationType(juce::Justification::centredRight);
     auto row1 = right.removeFromTop(26);
-    drumBox.setBounds(row1.removeFromLeft(80).reduced(1, 2));
-    kitLane.setBounds(row1.removeFromLeft(80).reduced(1, 2));
-    envBox.setBounds(row1.removeFromLeft(80).reduced(1, 2));
+    const int rw = row1.getWidth() / 3;
+    drumBox.setBounds(row1.removeFromLeft(rw).reduced(2, 2));
+    kitLane.setBounds(row1.removeFromLeft(rw).reduced(2, 2));
+    envBox.setBounds(row1.reduced(2, 2));
     auto row2 = right.removeFromTop(26);
-    rateBox.setBounds(row2.removeFromLeft(72).reduced(1, 2));
-    dbl.setBounds(row2.removeFromLeft(78).reduced(1, 2));
-    mute.setBounds(row2.removeFromLeft(58).reduced(1, 2));
-    solo.setBounds(row2.removeFromLeft(58).reduced(1, 2));
+    rateBox.setBounds(row2.removeFromLeft(72).reduced(2, 2));
+    dbl.setBounds(row2.removeFromLeft(84).reduced(2, 2));
+    mute.setBounds(row2.removeFromLeft(64).reduced(2, 2));
+    solo.setBounds(row2.reduced(2, 2));
     auto row3 = right.removeFromTop(22);
     lengthL.setBounds(row3.removeFromLeft(56));
     length.setBounds(row3);
@@ -781,7 +937,9 @@ void SmotherEditor::resized()
     midiL.setBounds(row4.removeFromLeft(56));
     midiNote.setBounds(row4);
 
-    auto knobsArea = right.removeFromTop(210);
+    right.removeFromBottom(4);
+    auto sampleRow = right.removeFromBottom(30);
+    auto knobsArea = right;
     const int kw = knobsArea.getWidth() / 5;
     const int kh = knobsArea.getHeight() / 3;
     juce::Slider *ks[] = { &tune, &decay, &tone, &pan, &level, &eqLo, &eqMid, &eqHi, &hp,
@@ -790,46 +948,203 @@ void SmotherEditor::resized()
                           &lpL,   &driveL, &crushL, &transL, &ottL, &chop0L };
     for (int i = 0; i < 15; ++i)
     {
-        const int c = i % 5, rw = i / 5;
-        layoutKnob(*ks[i], *ls[i], { knobsArea.getX() + c * kw, knobsArea.getY() + rw * kh, kw, kh });
+        const int c = i % 5, rw2 = i / 5;
+        layoutKnob(*ks[i], *ls[i], { knobsArea.getX() + c * kw, knobsArea.getY() + rw2 * kh, kw, kh });
     }
-    auto chopRow = right.removeFromTop(70);
-    layoutKnob(chop1, chop1L, chopRow.removeFromLeft(kw));
-    drop.setBounds(chopRow.removeFromTop(36).reduced(4, 4));
-    clearSample.setBounds(chopRow.reduced(4, 4));
+    layoutKnob(chop1, chop1L, sampleRow.removeFromLeft(kw));
+    drop.setBounds(sampleRow.removeFromLeft(sampleRow.getWidth() - 92).reduced(3, 3));
+    clearSample.setBounds(sampleRow.reduced(3, 3));
 
-    inspTitle.setBounds(right.removeFromTop(18));
-    typeBox.setBounds(right.removeFromTop(24).reduced(2, 2));
-    auto slvK = right.removeFromTop(90);
+    auto sl = sleeveCard.reduced(10, 0).withTrimmedTop(32).withTrimmedBottom(6);
+    inspTitle.setBounds(sleeveCard.getX() + 120, sleeveCard.getY() + 8, sleeveCard.getWidth() - 132, 18);
+    inspTitle.setJustificationType(juce::Justification::centredRight);
+    auto typeRow = sl.removeFromTop(26);
+    typeBox.setBounds(typeRow.removeFromLeft(typeRow.getWidth() - 130).reduced(2, 2));
+    delSleeve.setBounds(typeRow.reduced(2, 2));
+    auto slvK = sl;
     const int sw = slvK.getWidth() / 4;
     layoutKnob(att, attL, slvK.removeFromLeft(sw));
     layoutKnob(rel, relL, slvK.removeFromLeft(sw));
     layoutKnob(depth, depthL, slvK.removeFromLeft(sw));
     layoutKnob(curve, curveL, slvK);
-    delSleeve.setBounds(right.removeFromTop(26).reduced(4, 2));
 
-    grid.setBounds(r.reduced(2, 2));
+    grid.setBounds(gridCard.reduced(6, 0).withTrimmedTop(34).withTrimmedBottom(6));
+}
+
+void SmotherEditor::drawCard(juce::Graphics &g, juce::Rectangle<int> area, const juce::String &title,
+                             const juce::String &subtitle) const
+{
+    auto r = area.toFloat().reduced(0.5f);
+    g.setColour(juce::Colour(0xff141416));
+    g.fillRoundedRectangle(r, 6.f);
+    g.setColour(juce::Colour(0xff2c2c30));
+    g.drawRoundedRectangle(r, 6.f, 1.f);
+    g.setColour(juce::Colour(0xffefeff2));
+    g.setFont(fontOf(look.bold, 12.f));
+    g.drawText(title, area.getX() + 14, area.getY() + 9, 200, 16, juce::Justification::centredLeft, false);
+    if (subtitle.isNotEmpty())
+    {
+        g.setColour(juce::Colour(0xff4c4c52));
+        g.setFont(fontOf(look.face, 10.5f));
+        g.drawText(subtitle, area.getX() + 14, area.getY() + 9, area.getWidth() - 28, 16,
+                   juce::Justification::centredRight, false);
+    }
+    g.setColour(juce::Colour(0xff202024));
+    g.drawHorizontalLine(area.getY() + 29, (float)area.getX() + 12.f, (float)area.getRight() - 12.f);
+}
+
+void SmotherEditor::drawMeterColumn(juce::Graphics &g, juce::Rectangle<int> area, float peak, float rms,
+                                    const juce::String &label) const
+{
+    auto labelArea = area.removeFromBottom(13);
+    auto bar = area.reduced(3, 2);
+    g.setColour(juce::Colour(0xff0e0e10));
+    g.fillRoundedRectangle(bar.toFloat(), 2.f);
+    g.setColour(juce::Colour(0xff2c2c30));
+    g.drawRoundedRectangle(bar.toFloat(), 2.f, 0.8f);
+    const float rmsN = linToMeterNorm(rms), pkN = linToMeterNorm(peak);
+    const int rmsH = (int)std::round(rmsN * (float)bar.getHeight());
+    const int pkY = bar.getBottom() - (int)std::round(pkN * (float)bar.getHeight());
+    if (rmsH > 0)
+    {
+        g.setColour(juce::Colour(0xff6a6a72));
+        g.fillRect(bar.getX() + 1, bar.getBottom() - rmsH, bar.getWidth() - 2, rmsH);
+    }
+    if (pkN > 0.005f)
+        {
+            g.setColour(juce::Colour(0xffefeff2));
+            g.fillRect(bar.getX() + 1, std::clamp(pkY, bar.getY(), bar.getBottom() - 2), bar.getWidth() - 2, 2);
+        }
+    const float tickN = (-1.f + 60.f) / 66.f;
+    const int ty = bar.getBottom() - (int)std::round(tickN * (float)bar.getHeight());
+    g.setColour(juce::Colour(0xff8e8e96));
+    g.drawHorizontalLine(ty, (float)bar.getX() - 2.f, (float)bar.getRight() + 2.f);
+    g.setFont(fontOf(look.bold, 9.5f));
+    g.drawText(label, labelArea, juce::Justification::centred, false);
+}
+
+void SmotherEditor::drawGrColumn(juce::Graphics &g, juce::Rectangle<int> area, float grDb) const
+{
+    auto labelArea = area.removeFromBottom(13);
+    auto bar = area.reduced(3, 2);
+    g.setColour(juce::Colour(0xff0e0e10));
+    g.fillRoundedRectangle(bar.toFloat(), 2.f);
+    g.setColour(juce::Colour(0xff2c2c30));
+    g.drawRoundedRectangle(bar.toFloat(), 2.f, 0.8f);
+    const float grN = juce::jlimit(0.f, 1.f, grDb / 18.f);
+    const int grH = (int)std::round(grN * (float)bar.getHeight());
+    if (grH > 0)
+    {
+        g.setColour(juce::Colour(0xffefeff2));
+        g.fillRect(bar.getX() + 1, bar.getY() + 1, bar.getWidth() - 2, grH);
+    }
+    g.setColour(juce::Colour(0xff8e8e96));
+    g.setFont(fontOf(look.bold, 9.5f));
+    g.drawText("GR", labelArea, juce::Justification::centred, false);
+}
+
+void SmotherEditor::drawScope(juce::Graphics &g, juce::Rectangle<int> area) const
+{
+    auto plot = area.reduced(10, 0).withTrimmedTop(34).withTrimmedBottom(8);
+    g.setColour(juce::Colour(0xff0e0e10));
+    g.fillRoundedRectangle(plot.toFloat(), 4.f);
+    g.setColour(juce::Colour(0xff202024));
+    const float midY = (float)plot.getCentreY();
+    g.drawHorizontalLine((int)midY, (float)plot.getX() + 2.f, (float)plot.getRight() - 2.f);
+    for (int k = 1; k < 8; ++k)
+    {
+        const float x = (float)plot.getX() + (float)plot.getWidth() * (float)k / 8.f;
+        g.drawVerticalLine((int)x, (float)plot.getY() + 2.f, (float)plot.getBottom() - 2.f);
+    }
+    constexpr int N = smother::Engine::kScopeSize;
+    juce::Path path;
+    const float halfH = (float)plot.getHeight() * 0.44f;
+    for (int i = 0; i < N; ++i)
+    {
+        const float x = (float)plot.getX() + (float)i / (float)(N - 1) * (float)plot.getWidth();
+        const float y = midY - juce::jlimit(-1.f, 1.f, scope[(size_t)i]) * halfH;
+        if (i == 0)
+            path.startNewSubPath(x, y);
+        else
+            path.lineTo(x, y);
+    }
+    g.setColour(juce::Colour(0xffefeff2));
+    g.strokePath(path, juce::PathStrokeType(1.5f));
 }
 
 void SmotherEditor::paint(juce::Graphics &g)
 {
-    g.fillAll(bg);
-    g.setColour(line);
-    g.drawRect(getLocalBounds(), 1);
-    auto lookF = fontOf(look.bold, 22);
-    g.setFont(lookF);
-    g.setColour(juce::Colours::white);
-    g.drawText("CMPLXTY", 16, 8, 200, 20, juce::Justification::centredLeft);
-    g.setFont(fontOf(look.face, 13));
-    g.setColour(dim);
-    g.drawText("SMOTHER", 16, 28, 200, 16, juce::Justification::centredLeft);
-    // Meter
-    const float m = juce::jlimit(0.f, 1.f, proc.meter.load());
-    auto meter = juce::Rectangle<int>(getWidth() - 288, getHeight() - 36, 70, 8);
-    g.setColour(juce::Colour(0xff222222));
-    g.fillRect(meter);
-    g.setColour(accent);
-    g.fillRect(meter.withWidth(int(meter.getWidth() * m)));
+    g.fillAll(juce::Colour(0xff0b0b0c));
+
+    // Header bar
+    g.setColour(juce::Colour(0xff141416));
+    g.fillRect(headerRect);
+    g.setColour(juce::Colour(0xff2c2c30));
+    g.drawHorizontalLine(headerRect.getBottom() - 1, 0.f, (float)getWidth());
+    g.setFont(fontOf(look.bold, 22.f));
+    g.setColour(juce::Colour(0xffefeff2));
+    g.drawText("CMPLXTY", 16, 6, 120, 24, juce::Justification::centredLeft, false);
+    g.setFont(fontOf(look.face, 13.f));
+    g.setColour(juce::Colour(0xff8e8e96));
+    g.drawText("SMOTHER", 16, 28, 120, 16, juce::Justification::centredLeft, false);
+    g.setColour(juce::Colour(0xff4c4c52));
+    g.setFont(fontOf(look.bold, 10.5f));
+    g.drawText("v1.1.0", 108, 12, 60, 14, juce::Justification::centredLeft, false);
+
+    drawCard(g, masterCard, "MASTER", "GROOVE  |  M.HP / M.LP  |  M.OTT  |  OUTPUT");
+    drawCard(g, gridCard, "SEQUENCER", "STEPS  |  SLEEVES  |  ALL ROW");
+    drawCard(g, laneCard, "LANE", "");
+    drawCard(g, sleeveCard, "SLEEVE", "ATTACK  |  RELEASE  |  DEPTH  |  CURVE");
+
+    // Scope card
+    {
+        auto r = scopeCard.toFloat().reduced(0.5f);
+        g.setColour(juce::Colour(0xff141416));
+        g.fillRoundedRectangle(r, 6.f);
+        g.setColour(juce::Colour(0xff2c2c30));
+        g.drawRoundedRectangle(r, 6.f, 1.f);
+        g.setColour(juce::Colour(0xff8e8e96));
+        g.setFont(fontOf(look.bold, 10.5f));
+        g.drawText("OUTPUT SCOPE", scopeCard.getX() + 12, scopeCard.getY() + 8, 150, 16,
+                   juce::Justification::centredLeft, false);
+        const juce::String telem = "8x ELLIPTIC OS  |  PDC " + juce::String(proc.getLatencySamples()) +
+                                   " smp  |  DIST MATCH " + juce::String(dispAgDb > 0.05f ? "+" : "") +
+                                   juce::String(dispAgDb, 1) + " dB  |  TP GR " + juce::String(dispGrDb, 1) + " dB";
+        g.setColour(juce::Colour(0xff4c4c52));
+        g.setFont(fontOf(look.face, 10.5f));
+        g.drawText(telem, scopeCard.getX() + 160, scopeCard.getY() + 8, scopeCard.getWidth() - 172, 16,
+                   juce::Justification::centredRight, false);
+        drawScope(g, scopeCard);
+    }
+
+    // Output meter card
+    {
+        auto r = meterCard.toFloat().reduced(0.5f);
+        g.setColour(juce::Colour(0xff141416));
+        g.fillRoundedRectangle(r, 6.f);
+        g.setColour(juce::Colour(0xff2c2c30));
+        g.drawRoundedRectangle(r, 6.f, 1.f);
+        g.setColour(juce::Colour(0xff8e8e96));
+        g.setFont(fontOf(look.bold, 10.5f));
+        g.drawText("OUT  PEAK / RMS", meterCard.getX() + 12, meterCard.getY() + 6, 130, 14,
+                   juce::Justification::centredLeft, false);
+        const float pk = std::max(dispPeakL, dispPeakR);
+        const float pkDb = 20.f * std::log10(std::max(pk, 1.0e-5f));
+        g.setColour(juce::Colour(0xffefeff2));
+        g.drawText(pkDb <= -59.f ? "-inf" : juce::String(pkDb, 1) + " dB", meterCard.getX() + 120,
+                   meterCard.getY() + 6, meterCard.getWidth() - 132, 14, juce::Justification::centredRight, false);
+        auto mArea = meterCard.reduced(14, 8).withTrimmedTop(18);
+        const int cw = mArea.getWidth() / 3;
+        drawMeterColumn(g, mArea.removeFromLeft(cw), dispPeakL, dispRmsL, "L");
+        drawMeterColumn(g, mArea.removeFromLeft(cw), dispPeakR, dispRmsR, "R");
+        drawGrColumn(g, mArea, dispGrDb);
+    }
+
+    // ASCII status strip background
+    g.setColour(juce::Colour(0xff0e0e10));
+    g.fillRoundedRectangle(statusRect.toFloat(), 4.f);
+    g.setColour(juce::Colour(0xff2c2c30));
+    g.drawRoundedRectangle(statusRect.toFloat().reduced(0.5f), 4.f, 1.f);
 }
 
 void SmotherEditor::timerCallback()
@@ -846,11 +1161,31 @@ void SmotherEditor::timerCallback()
         status.setText(wavChip.lastError, juce::dontSendNotification);
         wavChip.lastError.clear();
     }
+    dispPeakL = proc.outPeakL.load();
+    dispPeakR = proc.outPeakR.load();
+    dispRmsL = proc.outRmsL.load();
+    dispRmsR = proc.outRmsR.load();
+    dispGrDb = std::max(0.f, -proc.reduction.load());
+    dispAgDb = proc.distAutoGainDb.load();
+    proc.copyScope(scope);
+
     const int ps = proc.playStep(0);
     const auto bpm = proc.tempo();
-    status.setText(juce::String::formatted("  %.1f BPM    step %d    -1 dB limiter    %d lanes", bpm,
-                                           ps, proc.pattern().numLanes),
-                   juce::dontSendNotification);
+    auto onOff = [](bool on) { return on ? "ON" : "OFF"; };
+    auto val = [this](int id) { return proc.state.getRawParameterValue(smother::definitions[id].id)->load(); };
+    const float pk = std::max(dispPeakL, dispPeakR);
+    const float pkDb = 20.f * std::log10(std::max(pk, 1.0e-5f));
+    juce::String txt;
+    txt << "[ SMOTHER 1.1.0 ]  |  " << juce::String(bpm, 1) << " BPM  |  STEP " << (ps < 0 ? juce::String("--") : juce::String(ps + 1))
+        << "  |  " << proc.pattern().numLanes << " LANES  |  PDC " << proc.getLatencySamples() << " smp"
+        << "  |  AUTOGAIN " << onOff(val(smother::AutoGain) >= 0.5f)
+        << "  |  TP LIMIT " << onOff(val(smother::TpLimit) >= 0.5f)
+        << "  |  BYPASS " << onOff(val(smother::Bypass) >= 0.5f)
+        << "  |  OUT " << (pkDb <= -59.f ? juce::String("-inf") : juce::String(pkDb, 1)) << " dB"
+        << "  |  GR " << juce::String(dispGrDb, 1) << " dB";
+    if (midiChip.lastError.isEmpty() && wavChip.lastError.isEmpty())
+        status.setText(txt, juce::dontSendNotification);
+    repaint(scopeCard.getUnion(meterCard).getUnion(statusRect));
     syncInspector();
 }
 
