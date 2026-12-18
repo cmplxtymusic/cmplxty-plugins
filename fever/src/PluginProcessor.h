@@ -46,5 +46,7 @@ class FeverProcessor final : public juce::AudioProcessor
     void syncTransport();
     fever::Engine engine;
     std::array<std::atomic<float> *, fever::Count> values{};
+    std::vector<float> bypassDelayL, bypassDelayR;
+    int bypassDelayPos = 0;
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(FeverProcessor)
 };

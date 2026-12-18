@@ -203,7 +203,7 @@ FeverEditor::FeverEditor(FeverProcessor &p)
         addAndMakeVisible(b);
     };
     setupTog(match, "MATCH", "Automatic gain match. Keeps loudness close across the FEVER sweep.");
-    setupTog(limit, "LIMIT", "Safety limiter at -1 dBFS. On by default.");
+    setupTog(limit, "TP LIMIT -1 dBTP", "True-peak lookahead limiter at -1.0 dBTP (48-sample PDC). On by default.");
     setupTog(heart, "HEART", "Wobble FEVER in time with the DAW tempo.");
     setupTog(reduce, "REDUCE MOTION", "Turn off the mood animation and the heartbeat visual.");
 
@@ -284,8 +284,8 @@ void FeverEditor::timerCallback()
     updateSideLabels();
     const float db = juce::Decibels::gainToDecibels(proc.meter.load(), -100.f);
     const float mk = proc.makeup.load();
-    status.setText("OUT " + juce::String(db, 1) + "   MATCH " + juce::String(mk, 1) + " dB   LIM " +
-                       juce::String(proc.reduction.load(), 1),
+    status.setText("OUT " + juce::String(db, 1) + " dB   MATCH " + juce::String(mk, 1) + " dB   TP GR " +
+                       juce::String(proc.reduction.load(), 1) + " dB",
                    juce::dontSendNotification);
     repaint();
 }
@@ -375,8 +375,18 @@ void FeverEditor::paint(juce::Graphics &g)
     g.fillAll(bg());
     // Header rule
     g.setColour(juce::Colour(0xff222222));
-    g.fillRect(0, 58, getWidth(), 1);
+    g.fillRect(0, 66, getWidth(), 1);
     g.fillRect(0, 405, getWidth(), 1);
+
+    // Version badge (monochrome obsidian/silver)
+    const juce::Rectangle<float> vBadge(118.f, 30.f, 44.f, 18.f);
+    g.setColour(panel());
+    g.fillRoundedRectangle(vBadge, 4.f);
+    g.setColour(line());
+    g.drawRoundedRectangle(vBadge, 4.f, 1.f);
+    g.setFont(juce::Font(juce::FontOptions(look.faceB).withHeight(11.f)));
+    g.setColour(ink());
+    g.drawText("1.1.0", vBadge.toNearestInt(), juce::Justification::centred);
 
     const auto settings = proc.getSettings();
     const float fv = settings[fever::Heartbeat] >= 0.5f ? proc.viewFever.load() : settings[fever::FeverAmt];
@@ -463,12 +473,12 @@ void FeverEditor::resized()
     depth.setBounds(515, 445, 84, 96);
     depthName.setBounds(515, 542, 84, 16);
 
-    match.setBounds(390, 440, 108, 26);
-    limit.setBounds(390, 470, 108, 26);
-    heart.setBounds(390, 500, 54, 28);
-    rate.setBounds(448, 500, 62, 28);
-    reduce.setBounds(250, 16, 160, 30);
-    status.setBounds(430, 48, 336, 14);
+    match.setBounds(382, 440, 126, 26);
+    limit.setBounds(382, 470, 126, 26);
+    heart.setBounds(382, 500, 60, 28);
+    rate.setBounds(446, 500, 62, 28);
+    reduce.setBounds(246, 14, 156, 30);
+    status.setBounds(416, 48, 352, 14);
 }
 
 void FeverEditor::file(bool write)

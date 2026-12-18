@@ -156,15 +156,15 @@ float rms(const juce::AudioBuffer<float> &b, int start = 0, int count = -1, int 
     return k ? (float)std::sqrt(s / (double)k) : 0;
 }
 
-double residualDb(const juce::AudioBuffer<float> &a, const juce::AudioBuffer<float> &b, int start = 0)
+double residualDb(const juce::AudioBuffer<float> &a, const juce::AudioBuffer<float> &b, int start = 0, int lag = 0)
 {
-    const int n = std::min(a.getNumSamples(), b.getNumSamples());
+    const int n = std::min(a.getNumSamples(), b.getNumSamples() - lag);
     double s = 0, d = 0;
     long k = 0;
     for (int c = 0; c < std::min(a.getNumChannels(), b.getNumChannels()); ++c)
         for (int i = start; i < n; ++i)
         {
-            const double x = a.getSample(c, i), y = b.getSample(c, i);
+            const double x = a.getSample(c, i), y = b.getSample(c, i + lag);
             s += x * x;
             d += (y - x) * (y - x);
             ++k;
@@ -459,7 +459,7 @@ int tests(const juce::File &folder)
         fillSine(b, sr, 440, 0.5);
         auto dry = b;
         processN(p, b);
-        nullDb = residualDb(dry, b, (int)(0.2 * sr));
+        nullDb = residualDb(dry, b, (int)(0.2 * sr), p.getLatencySamples());
         record("centre_null_db", nullDb);
         check(nullDb < -60.0, "centre is dry: residual under -60 dB relative");
         writeWav(folder.getChildFile("centre-null.wav"), b, sr);
@@ -478,7 +478,7 @@ int tests(const juce::File &folder)
         fillSine(b, sr, 440, 0.5);
         auto dry = b;
         processN(p, b);
-        const double d = residualDb(dry, b, (int)(0.4 * sr));
+        const double d = residualDb(dry, b, (int)(0.4 * sr), p.getLatencySamples());
         record("centre_null_gainmatch_db", d);
         check(d < -60.0, "centre stays dry with gain match on");
     }
@@ -506,7 +506,7 @@ int tests(const juce::File &folder)
                 settleSignal(p, tone, (int)(0.7 * sr));
                 juce::AudioBuffer<float> b(tone);
                 processN(p, b);
-                const double e = residualDb(tone, b, (int)(0.15 * sr));
+                const double e = residualDb(tone, b, (int)(0.15 * sr), p.getLatencySamples());
                 // residualDb is more negative when closer to dry; convert to linear energy ratio.
                 const double energy = std::pow(10.0, e / 10.0);
                 acc.push_back(energy);
@@ -579,11 +579,13 @@ int tests(const juce::File &folder)
         juce::AudioBuffer<float> tone(2, (int)(sr));
         fillSine(tone, sr, 440, 0.5);
 
-        auto residual = [](const juce::AudioBuffer<float> &wet, const juce::AudioBuffer<float> &dry) {
-            juce::AudioBuffer<float> r(wet.getNumChannels(), wet.getNumSamples());
+        auto residual = [&p](const juce::AudioBuffer<float> &wet, const juce::AudioBuffer<float> &dry) {
+            const int lag = p.getLatencySamples();
+            const int m = std::max(0, wet.getNumSamples() - lag);
+            juce::AudioBuffer<float> r(wet.getNumChannels(), m);
             for (int c = 0; c < wet.getNumChannels(); ++c)
-                for (int i = 0; i < wet.getNumSamples(); ++i)
-                    r.setSample(c, i, wet.getSample(c, i) - dry.getSample(c, i));
+                for (int i = 0; i < m; ++i)
+                    r.setSample(c, i, wet.getSample(c, i + lag) - dry.getSample(c, i));
             return r;
         };
         auto spreadCents = [&](const juce::AudioBuffer<float> &buf, double expect) {
@@ -1049,8 +1051,9 @@ int tests(const juce::File &folder)
         auto dry = b2;
         processN(p, b2);
         double md = 0;
-        for (int i = 512; i < 4096; ++i)
-            md = std::max(md, (double)std::abs(b2.getSample(0, i) - dry.getSample(0, i)));
+        const int bLag = p.getLatencySamples();
+        for (int i = 512; i < 4096 - bLag; ++i)
+            md = std::max(md, (double)std::abs(b2.getSample(0, i + bLag) - dry.getSample(0, i)));
         record("bypass_max_diff", md);
         check(md < 1e-4, "bypass is transparent after the fade");
 

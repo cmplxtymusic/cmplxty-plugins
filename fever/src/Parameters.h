@@ -9,6 +9,7 @@
 namespace fever
 {
 inline constexpr float kCeiling = 0.8912509381337456f; // -1 dBFS
+inline constexpr float kTpCeiling = 0.8609937521846006f; // -1.30 dBFS internal true-peak target (<= -1.0 dBTP)
 inline constexpr float kPi = 3.14159265358979323846f;
 inline constexpr double kPiD = 3.14159265358979323846;
 inline constexpr int kRatios = 5;

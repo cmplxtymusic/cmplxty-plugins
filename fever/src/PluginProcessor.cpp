@@ -47,7 +47,19 @@ FeverProcessor::FeverProcessor()
         values[(size_t)i] = state.getRawParameterValue(fever::definitions[(size_t)i].id);
 }
 
-void FeverProcessor::prepareToPlay(double sr, int block) { engine.prepare(sr, block); }
+void FeverProcessor::prepareToPlay(double sr, int block)
+{
+    engine.prepare(sr, block);
+    fever::Settings s;
+    pullSettings(s);
+    engine.set(s);
+    engine.snap();
+    const int lat = engine.getLatencySamples();
+    setLatencySamples(lat);
+    bypassDelayL.assign((size_t)std::max(1, lat), 0.f);
+    bypassDelayR.assign((size_t)std::max(1, lat), 0.f);
+    bypassDelayPos = 0;
+}
 
 bool FeverProcessor::isBusesLayoutSupported(const BusesLayout &l) const
 {
@@ -175,8 +187,29 @@ void FeverProcessor::processBlock(juce::AudioBuffer<float> &buffer, juce::MidiBu
 void FeverProcessor::processBlockBypassed(juce::AudioBuffer<float> &buffer, juce::MidiBuffer &midi)
 {
     midi.clear();
+    const int n = buffer.getNumSamples();
+    const int c = buffer.getNumChannels();
     for (int ch = getTotalNumInputChannels(); ch < getTotalNumOutputChannels(); ++ch)
-        buffer.clear(ch, 0, buffer.getNumSamples());
+        buffer.clear(ch, 0, n);
+    const int lat = (int)bypassDelayL.size();
+    if (lat > 0 && c > 0 && n > 0)
+    {
+        float *l = buffer.getWritePointer(0);
+        float *r = c > 1 ? buffer.getWritePointer(1) : nullptr;
+        for (int i = 0; i < n; ++i)
+        {
+            const float inL = l[i];
+            l[i] = bypassDelayL[(size_t)bypassDelayPos];
+            bypassDelayL[(size_t)bypassDelayPos] = inL;
+            if (r != nullptr)
+            {
+                const float inR = r[i];
+                r[i] = bypassDelayR[(size_t)bypassDelayPos];
+                bypassDelayR[(size_t)bypassDelayPos] = inR;
+            }
+            bypassDelayPos = (bypassDelayPos + 1) % lat;
+        }
+    }
 }
 
 void FeverProcessor::getStateInformation(juce::MemoryBlock &dest)
