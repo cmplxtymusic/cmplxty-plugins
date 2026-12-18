@@ -33,9 +33,11 @@ const cw::PDef kParams[] = {
     { "mix",        "Mix",             'f', 0.0f, 1.0f, 0.001f, 1.0f, 1.0f, "%" },
     { "output",     "Output",          'f', -24.0f, 12.0f, 0.1f, 1.0f, 0.0f, "dB" },
     { "bypass",       "Bypass",        'b', 0, 1, 1, 1, 0.0f, "" },
+    { "autoGain",     "Auto Gain",     'b', 0, 1, 1, 1, 1.0f, "" },
+    { "tpLimit",      "TP Limit",      'b', 0, 1, 1, 1, 0.0f, "" },
 };
 enum { kDrOn, kDrDrive, kDrMode, kDrTone, kFlOn, kFlMode, kFlCut, kFlReso, kFlVowel, kFlLfoRate, kFlLfoDepth, kGtOn, kGtRate, kGtPattern, kGtDepth, kGtSmooth,
-       kStOn, kStLen, kStGate, kStDecay, kTsOn, kTsStop, kTsStart, kDj, kIntensity, kMix, kOutput, kBypass, kNumParams };
+       kStOn, kStLen, kStGate, kStDecay, kTsOn, kTsStop, kTsStart, kDj, kIntensity, kMix, kOutput, kBypass, kAutoGain, kTpLimit, kNumParams };
 static_assert (sizeof (kParams) / sizeof (kParams[0]) == kNumParams, "parameter table and index enum disagree");
 } // namespace
 
@@ -46,6 +48,8 @@ NeonFXProcessor::NeonFXProcessor()
 {
     bypassParam = dynamic_cast<juce::AudioParameterBool*> (apvts.getParameter ("bypass"));
     presets.keepIds.addIfNotAlreadyThere ("bypass");   // presets never bypass / un-bypass
+    presets.keepIds.addIfNotAlreadyThere ("tpLimit");  // keep user safety ceiling sticky
+    presets.keepIds.addIfNotAlreadyThere ("autoGain");
     for (auto& d : kParams) raw.push_back (apvts.getRawParameterValue (d.id));
 }
 
@@ -68,16 +72,19 @@ cw::dsp::Params NeonFXProcessor::currentParams() const
     p.stOn = b (kStOn); p.stLen = c (kStLen, 7); p.stGate = val (kStGate); p.stDecay = val (kStDecay);
     p.tsOn = b (kTsOn); p.tsStop = val (kTsStop); p.tsStart = val (kTsStart);
     p.dj = val (kDj); p.intensity = val (kIntensity); p.mix = val (kMix); p.outDb = val (kOutput);
+    p.autoGain = b (kAutoGain); p.tpLimit = b (kTpLimit);
     return p;
 }
 
 void NeonFXProcessor::prepareToPlay (double sr, int block)
 {
-    bypass.prepare (sr, block, juce::jmax (1, getMainBusNumOutputChannels()), 0);
     engine.prepare (sr > 0 ? sr : 48000.0);
     engine.setParams (currentParams());
+    engine.snapSmoothers();
+    const int lat = engine.getLatencySamples();
+    bypass.prepare (sr, block, juce::jmax (1, getMainBusNumOutputChannels()), lat);
     scratchR.assign ((size_t) juce::jmax (block, 4096), 0.0f);
-    setLatencySamples (0);
+    setLatencySamples (lat);
 }
 
 void NeonFXProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi)

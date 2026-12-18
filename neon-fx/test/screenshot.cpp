@@ -31,13 +31,14 @@ int procTests()
     auto txt = [] (NeonFXProcessor& p, const char* id, float val) { auto* q = p.apvts.getParameter (id); return q->getText (q->convertTo0to1 (val), 20); };
     {
         NeonFXProcessor proc; proc.setRateAndBufferSizeDetails (sr, bs); proc.prepareToPlay (sr, bs);
-        check (proc.getTotalNumInputChannels() == 2 && proc.getTotalNumOutputChannels() == 2 && ! proc.acceptsMidi() && proc.getLatencySamples() == 0, "effect: stereo in / out, no MIDI, zero latency");
-        check (proc.getParameters().size() == 27 && v (proc, "stOn") == 0 && v (proc, "tsOn") == 0 && v (proc, "djFilter") == 0.0f, "27 parameters, hold FX off by default");
+        check (proc.getTotalNumInputChannels() == 2 && proc.getTotalNumOutputChannels() == 2 && ! proc.acceptsMidi() && proc.getLatencySamples() == 51, "effect: stereo in / out, no MIDI, 51-sample constant PDC");
+        check (proc.getParameters().size() == 30 && v (proc, "stOn") == 0 && v (proc, "tsOn") == 0 && v (proc, "djFilter") == 0.0f, "30 parameters, hold FX off by default");
         check (txt (proc, "djFilter", 0.0f) == "Off" && txt (proc, "djFilter", -0.5f).startsWith ("LP") && txt (proc, "djFilter", 0.5f).startsWith ("HP"), "DJ filter text Off / LP / HP");
         for (auto* id : { "drOn", "flOn", "gtOn" }) set (proc, id, 0.0f);
         proc.reset();
         const auto in = sine (48000, 440.0, 0.5f); auto y = render (proc, in); double d = 0;
-        for (size_t i = 0; i < y.size(); ++i) d = std::max (d, (double) std::fabs (y[i] - in[i]));
+        const size_t pdc = (size_t) proc.getLatencySamples();
+        for (size_t i = pdc; i < y.size(); ++i) d = std::max (d, (double) std::fabs (y[i] - in[i - pdc]));
         check (d == 0.0, "every module off = bit-exact passthrough");
         set (proc, "gtOn", 1.0f); set (proc, "gtDepth", 1.0f); set (proc, "gtPattern", 1.0f); set (proc, "gtRate", 1.0f);
         proc.testTransport = cw::dsp::Transport { 120.0, 0.0, true }; proc.reset();

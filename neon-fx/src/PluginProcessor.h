@@ -44,6 +44,8 @@ public:
     void reset() override { engine.reset(); }
 
     float outLevel() const noexcept { return engine.outPeak.load (std::memory_order_relaxed); }
+    cw::dsp::MeterSnapshot getMeters() const noexcept { return engine.getMeters(); }
+    void copyScope (float* dryDst, float* wetDst) const noexcept { engine.copyScope (dryDst, wetDst); }
     const cw::dsp::Engine& dspEngine() const noexcept { return engine; }
     cw::dsp::Params currentParams() const;
     std::atomic<float> hostBpm { 120.0f };

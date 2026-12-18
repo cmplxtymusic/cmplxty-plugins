@@ -3,8 +3,8 @@
 
 namespace
 {
-const juce::Colour kBg (0xff0c0c0c), kPanel (0xff181818), kPri (0xffffffff), kSec (0xffb8b8b8), kDim (0xff9f9f9f), kTrack (0xff2d2d2d);
-const juce::Colour kAcc (0xffffe600);   // Neon FX: the one accent colour (value arcs, switches, title rule)
+const juce::Colour kBg (0xff0a0a0c), kPanel (0xff131317), kPri (0xfff4f4f6), kSec (0xffc8c8cf), kDim (0xff8a8a94), kTrack (0xff26262e);
+const juce::Colour kAcc (0xffe8e8ef);   // CMPLXTY monochrome silver-white accent
 constexpr int kFooterH = 22;
 
 using cwui::uiFont;
@@ -268,8 +268,21 @@ void Panel::Look::drawToggleButton (juce::Graphics& g, juce::ToggleButton& b, bo
 void Panel::Look::drawButtonBackground (juce::Graphics& g, juce::Button& b, const juce::Colour& c, bool highlighted, bool down)
 {
     auto r = b.getLocalBounds().toFloat().reduced (0.5f);
-    g.setColour (c.brighter (down ? 0.4f : highlighted ? 0.2f : 0.0f)); g.fillRoundedRectangle (r, 3.0f);
-    g.setColour (kPri.withAlpha (0.55f)); g.drawRoundedRectangle (r, 3.0f, 1.0f);
+    const bool tog = b.getClickingTogglesState() && b.getToggleState();
+    if (tog)
+    {
+        g.setColour (down ? kSec : highlighted ? kPri : kAcc);
+        g.fillRoundedRectangle (r, 4.0f);
+        g.setColour (kPri);
+        g.drawRoundedRectangle (r, 4.0f, 1.0f);
+    }
+    else
+    {
+        g.setColour (c.brighter (down ? 0.35f : highlighted ? 0.18f : 0.0f));
+        g.fillRoundedRectangle (r, 4.0f);
+        g.setColour (kPri.withAlpha (highlighted ? 0.55f : 0.28f));
+        g.drawRoundedRectangle (r, 4.0f, 1.0f);
+    }
 }
 
 //==============================================================================
@@ -384,6 +397,21 @@ Panel::Panel (NeonFXProcessor& p, juce::AudioProcessorEditor& o) : proc (p), own
     undoBtn.onClick = [this] { proc.undoManager.undo(); };
     redoBtn.onClick = [this] { proc.undoManager.redo(); };
 
+    for (auto* b : { &autoGainBtn, &tpLimitBtn, &bypassBtn })
+    {
+        b->setClickingTogglesState (true);
+        b->setLookAndFeel (&look);
+        b->setColour (juce::TextButton::buttonOnColourId, kAcc);
+        b->setColour (juce::TextButton::buttonColourId, juce::Colour (0xff1b1b21));
+        b->setColour (juce::TextButton::textColourOnId, juce::Colour (0xff0a0a0c));
+        b->setColour (juce::TextButton::textColourOffId, kSec);
+        b->setWantsKeyboardFocus (false);
+        b->setMouseClickGrabsKeyboardFocus (false);
+        addAndMakeVisible (*b);
+    }
+    autoGainAtt = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment> (proc.apvts, "autoGain", autoGainBtn);
+    tpLimitAtt  = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment> (proc.apvts, "tpLimit", tpLimitBtn);
+    bypassAtt   = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment> (proc.apvts, "bypass", bypassBtn);
     for (auto* b : { &presetPrev, &presetBtn, &presetNext })
     {
         b->setLookAndFeel (&look); addAndMakeVisible (*b);
@@ -433,7 +461,7 @@ Panel::~Panel()
     for (auto& t : togs) { t->button.setLookAndFeel (nullptr); t->label.setLookAndFeel (nullptr); }
     for (auto& s : sections) { s->power.setLookAndFeel (nullptr); s->label.setLookAndFeel (nullptr); }
     undoBtn.setLookAndFeel (nullptr); redoBtn.setLookAndFeel (nullptr);
-    for (auto* b : { &presetPrev, &presetBtn, &presetNext }) b->setLookAndFeel (nullptr);
+    for (auto* b : { &presetPrev, &presetBtn, &presetNext, &autoGainBtn, &tpLimitBtn, &bypassBtn }) b->setLookAndFeel (nullptr);
     banner.setLookAndFeel (nullptr);
 }
 
@@ -744,13 +772,20 @@ void Panel::paint (juce::Graphics& g)
     g.setColour (juce::Colours::white.withAlpha (0.015f));
     for (int y = 0; y < getHeight(); y += 4) g.fillRect (0, y, getWidth(), 1);
     g.setColour (kPri);
-    g.setFont (uiFont (24.0f, true));
-    g.drawText (sp.title, 16, 7, 420, 32, juce::Justification::centredLeft);
-    g.setColour (kSec);
-    g.fillRect (16, 42, 150, 2);
-    g.setColour (kAcc); g.fillRect (166, 42, 24, 2);
-    g.setColour (kDim); g.setFont (uiFont (10.5f, true));
-    g.drawText (sp.subtitle, 200, 36, 300, 12, juce::Justification::centredLeft);
+    g.setFont (uiFont (22.0f, true));
+    g.drawText (sp.title, 16, 6, 210, 28, juce::Justification::centredLeft);
+    // 1.1.0 version badge
+    {
+        auto badge = juce::Rectangle<float> (224.0f, 11.0f, 44.0f, 18.0f);
+        g.setColour (juce::Colour (0xff1d1d24)); g.fillRoundedRectangle (badge, 4.0f);
+        g.setColour (kPri.withAlpha (0.35f)); g.drawRoundedRectangle (badge, 4.0f, 1.0f);
+        g.setColour (kPri); g.setFont (uiFont (10.5f, true));
+        g.drawText (CW_VERSION_STRING, badge.toNearestInt(), juce::Justification::centred);
+    }
+    g.setColour (kSec.withAlpha (0.7f));
+    g.fillRect (16.0f, 38.0f, 120.0f, 1.5f);
+    g.setColour (kDim); g.setFont (uiFont (9.8f, true));
+    g.drawText ("STUTTER / GATE / TAPE STOP / FILTER / 16x DRIVE", 16, 41, 340, 12, juce::Justification::centredLeft);
 
     for (auto& s : sections)
     {
@@ -765,9 +800,9 @@ void Panel::paint (juce::Graphics& g)
     // footer: version, notes, update switch
     g.setFont (uiFont (11.0f));
     g.setColour (kDim.withAlpha (0.8f));
-    g.drawText (juce::String ("v") + CW_VERSION_STRING + "  -  free, GPLv3  -  cmplxty.music", footerArea.getX() + 16, footerArea.getY(), 230, footerArea.getHeight(), juce::Justification::centredLeft);
+    g.drawText (juce::String ("v") + CW_VERSION_STRING + " | 16x OS | 51 smp PDC | 120 Hz BASS-MONO | cmplxty.music", footerArea.getX() + 16, footerArea.getY(), 390, footerArea.getHeight(), juce::Justification::centredLeft);
     g.setColour (footerNote.isNotEmpty() ? kSec.withAlpha (0.9f) : kDim);
-    g.drawFittedText (footerNote, footerArea.getX() + 250, footerArea.getY(), footerArea.getWidth() - 250 - 210, footerArea.getHeight(), juce::Justification::centredLeft, 1);
+    g.drawFittedText (footerNote, footerArea.getX() + 412, footerArea.getY(), footerArea.getWidth() - 412 - 200, footerArea.getHeight(), juce::Justification::centredLeft, 1);
     auto ul = updateLinkBounds();
     g.setColour (updatesOn ? kPri.withAlpha (0.85f) : kDim);
     g.drawText (updatesOn ? "UPDATE CHECK: ON" : "UPDATE CHECK: OFF", ul, juce::Justification::centredRight);
@@ -815,10 +850,14 @@ void Panel::resized()
         }
         if (ss.powerId != nullptr) s->power.setBounds (ss.area.getRight() - 50, ss.area.getY() + 4, 42, 16);
     }
-    undoBtn.setBounds (W - 128, 12, 56, 24); redoBtn.setBounds (W - 68, 12, 56, 24);
-    const int px = W / 2 + 2;   // preset bar right of centre (452 at the 900 px base width)
-    presetPrev.setBounds (px, 12, 26, 24); presetBtn.setBounds (px + 30, 12, 236, 24); presetNext.setBounds (px + 270, 12, 26, 24);
-    banner.setBounds (W - 136 - 392, 9, 392, 28);
+    bypassBtn.setBounds   (W - 88,  12, 72,  24);
+    tpLimitBtn.setBounds  (W - 228, 12, 134, 24);
+    autoGainBtn.setBounds (W - 318, 12, 84,  24);
+    redoBtn.setBounds     (W - 374, 12, 48,  24);
+    undoBtn.setBounds     (W - 426, 12, 48,  24);
+    const int px = 368;
+    presetPrev.setBounds (px, 12, 26, 24); presetBtn.setBounds (px + 30, 12, 234, 24); presetNext.setBounds (px + 268, 12, 26, 24);
+    banner.setBounds (px, 9, 392, 28);
     popup.setBounds (getLocalBounds());
 }
 

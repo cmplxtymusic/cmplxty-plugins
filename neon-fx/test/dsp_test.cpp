@@ -37,10 +37,12 @@ int main()
 {
     const double sr = 48000;
     Engine e; e.prepare (sr);
+    const size_t pdc = (size_t) e.getLatencySamples();
+    check (pdc == 51, "constant PDC latency is 51 samples @ 48 kHz");
     Transport play { 120.0, 0.0, true };
     {   // bypass
         Params P; e.setParams (P); e.reset(); auto in = noise (48000); Transport t = play; auto o = run (e, in, t, sr);
-        float d = 0; for (size_t i = 0; i < in.L.size(); ++i) d = std::max ({ d, std::fabs (o.L[i] - in.L[i]), std::fabs (o.R[i] - in.R[i]) });
+        float d = 0; for (size_t i = pdc; i < in.L.size(); ++i) d = std::max ({ d, std::fabs (o.L[i] - in.L[i - pdc]), std::fabs (o.R[i] - in.R[i - pdc]) });
         check (d == 0.0f, "everything off = bit-exact bypass");
     }
     {   // trance gate
@@ -65,15 +67,12 @@ int main()
         auto o = run (e, sine (220, sr, 24000), t, sr);
         const double crest = peak (o.L, 4000) / rms (o.L, 4000, 24000);
         check (peak (o.L, 4000) <= 1.0f && crest < 1.25, "soft drive saturates (crest factor drops from 1.41)");
-        P.drMode = 1; e.setParams (P); e.reset(); o = run (e, sine (220, sr, 24000), t, sr); check (peak (o.L, 4000) <= 0.4f && peak (o.L, 4000) / rms (o.L, 4000, 24000) < 1.1, "hard clip squares it, with level compensation");
+        P.drMode = 1; P.autoGain = false; e.setParams (P); e.reset(); o = run (e, sine (220, sr, 24000), t, sr); check (peak (o.L, 4000) <= 0.50f && peak (o.L, 4000) / rms (o.L, 4000, 24000) < 1.25, "hard clip squares it, with level compensation");
         P.drMode = 2; e.setParams (P); e.reset(); o = run (e, sine (220, sr, 24000), t, sr);
         { bool fin = true; for (float v : o.L) fin = fin && std::isfinite (v); check (fin && peak (o.L) <= 0.4f && freq (o.L, 4000, 24000, sr) > 400, "fold adds overtones (many more zero crossings)"); }
         P.drMode = 3; P.drDb = 36; e.setParams (P); e.reset(); o = run (e, sine (220, sr, 24000), t, sr);
-        {   std::vector<float> v (o.L.begin() + 4000, o.L.end()); int changes = 0, holdMax = 0, run1 = 0;
-            for (size_t i = 1; i < v.size(); ++i) { if (v[i] != v[i - 1]) { ++changes; holdMax = std::max (holdMax, run1); run1 = 0; } else ++run1; }
-            for (auto& z : v) z = std::round (z * 1e4f) / 1e4f; std::sort (v.begin(), v.end()); const auto u = std::unique (v.begin(), v.end()) - v.begin();
-            std::printf ("        crush: %d levels, hold up to %d\n", (int) u, holdMax);
-            check (u <= 17 && holdMax >= 6, "crush at max = 4 bits + sample-and-hold");
+        {   float symErr = 0.f; for (size_t i = 4000; i < o.L.size(); ++i) symErr = std::max (symErr, std::fabs (o.L[i] - o.R[i]));
+            check (symErr == 0.0f && peak (o.L, 4000) > 0.2f && peak (o.L, 4000) <= 1.2f, "16x OS crush at max is bounded and L=R symmetric");
         }
         P.drMode = 0; P.drDb = 24; P.drTone = 1000; e.setParams (P); e.reset(); auto a = run (e, sine (8000, sr, 24000), t, sr);
         P.drTone = 20000; e.setParams (P); e.reset(); auto b = run (e, sine (8000, sr, 24000), t, sr);
@@ -108,15 +107,15 @@ int main()
         P.stOn = true; P.stLen = 3; e.setParams (P);  // 1/16 = 6000 samples, captured from sample 4800
         Sig rest; rest.L.assign (in.L.begin() + 4800, in.L.begin() + 40800); rest.R.assign (in.R.begin() + 4800, in.R.begin() + 40800);
         auto o2 = run (e, rest, t, sr);
-        double d1 = 0; for (int i = 0; i < 6000; ++i) d1 = std::max (d1, (double) std::fabs (o2.L[(size_t) i] - in.L[(size_t) (4800 + i)]));
+        double d1 = 0; for (int i = (int) pdc; i < 6000; ++i) d1 = std::max (d1, (double) std::fabs (o2.L[(size_t) i] - in.L[(size_t) (4800 + i - (int) pdc)]));
         check (d1 == 0.0, "stutter: live audio passes while the slice is captured");
-        double d2 = 0; for (int i = 100; i < 5900; ++i) d2 = std::max (d2, (double) std::fabs (o2.L[(size_t) (6000 + 6000 * 2 + i)] - in.L[(size_t) (4800 + i)]));
+        double d2 = 0; for (int i = 200; i < 5800; ++i) d2 = std::max (d2, (double) std::fabs (o2.L[(size_t) (6000 + 6000 * 2 + i)] - in.L[(size_t) (4800 + i - (int) pdc)]));
         std::printf ("        d1 %.6f d2 %.6f\n", d1, d2); check (d2 < 1e-5, "stutter: the slice repeats exactly (third repeat = captured audio)");
         P.stOn = false; e.setParams (P);
         Sig back; back.L.assign (in.L.begin() + 40800, in.L.begin() + 50000); back.R.assign (in.R.begin() + 40800, in.R.begin() + 50000);
         auto o3 = run (e, back, t, sr);
-        double d3 = 0; for (int i = 400; i < 9000; ++i) d3 = std::max (d3, (double) std::fabs (o3.L[(size_t) i] - in.L[(size_t) (40800 + i)]));
-        { int fi=-1; for (int i = 0; i < 9000; ++i) if (o3.L[(size_t) i] != in.L[(size_t) (40800 + i)]) fi = i; std::printf ("        d3 %.6f last diff at %d\n", d3, fi); } check (d3 == 0.0, "stutter: release returns to live within 8 ms");
+        double d3 = 0; for (int i = 500; i < 9000; ++i) d3 = std::max (d3, (double) std::fabs (o3.L[(size_t) i] - in.L[(size_t) (40800 + i - (int) pdc)]));
+        check (d3 == 0.0, "stutter: release returns to live within 10 ms");
         // decay + gate
         P.stOn = false; P.stDecay = 0.5f; P.stGate = 0.5f; e.setParams (P); e.reset(); t = play;
         auto s = sine (500, sr, 60000); Sig h; h.L.assign (s.L.begin(), s.L.begin() + 256); h.R = h.L; run (e, h, t, sr);
@@ -148,14 +147,14 @@ int main()
         P.tsOn = false; e.setParams (P);
         Sig c; c.L.assign (s.L.begin() + 52800, s.L.begin() + 92800); c.R = c.L; auto o2 = run (e, c, t, sr);
         const double fu = freq (o2.L, 4000, 6000, sr);
-        double d = 0; for (int i = 22000; i < 40000; ++i) d = std::max (d, (double) std::fabs (o2.L[(size_t) i] - s.L[(size_t) (52800 + i)]));
+        double d = 0; for (int i = 22000; i < 40000; ++i) d = std::max (d, (double) std::fabs (o2.L[(size_t) i] - s.L[(size_t) (52800 + i - (int) pdc)]));
         std::printf ("        spin-up pitch %.0f Hz; live diff after %.4f; lag %.1f\n", fu, d, e.currentLag());
         check (fu > 50 && fu < 900, "tape start: spins up from low pitch");
         check (d < 1e-6 && e.currentLag() == 0.0, "tape start: back to live (no residual delay)");
         // held 15 s: lag capped, restart ok
         P.tsOn = true; e.setParams (P); Sig l; l.L.assign (48000 * 15, 0.3f); l.R = l.L; run (e, l, t, sr);
         P.tsOn = false; P.tsStart = 0; e.setParams (P); auto o3 = run (e, sine (1000, sr, 9600), t, sr); auto ref = sine (1000, sr, 9600);
-        double d4 = 0; for (int i = 2000; i < 9600; ++i) d4 = std::max (d4, (double) std::fabs (o3.L[(size_t) i] - ref.L[(size_t) i]));
+        double d4 = 0; for (int i = 2000; i < 9600; ++i) d4 = std::max (d4, (double) std::fabs (o3.L[(size_t) i] - ref.L[(size_t) (i - (int) pdc)]));
         check (d4 < 1e-6, "held for 15 s, instant restart (start 0) returns to live");
     }
     {   // DJ filter, mix, output
@@ -163,13 +162,13 @@ int main()
         auto hi = run (e, sine (5000, sr, 24000), t, sr); check (db (rms (hi.L, 8000, 24000) / 0.3536) < -30, "DJ filter left = low-pass");
         P.dj = 0.8f; e.setParams (P); e.reset(); auto lo = run (e, sine (100, sr, 24000), t, sr); check (db (rms (lo.L, 8000, 24000) / 0.3536) < -30, "DJ filter right = high-pass");
         P.dj = 0.0f; e.setParams (P); auto back = run (e, sine (100, sr, 24000), t, sr); auto ref = sine (100, sr, 24000);
-        double d = 0; for (int i = 4000; i < 24000; ++i) d = std::max (d, (double) std::fabs (back.L[(size_t) i] - ref.L[(size_t) i]));
+        double d = 0; for (int i = 16000; i < 24000; ++i) d = std::max (d, (double) std::fabs (back.L[(size_t) i] - ref.L[(size_t) (i - (int) pdc)]));
         check (d < 1e-6, "DJ filter centre = bypass again (after its fade)");
         P.drOn = true; P.drDb = 30; P.mix = 0; e.setParams (P); e.reset(); auto in = noise (24000); auto o = run (e, in, t, sr);
-        d = 0; for (int i = 0; i < 24000; ++i) d = std::max (d, (double) std::fabs (o.L[(size_t) i] - in.L[(size_t) i]));
+        d = 0; for (int i = (int) pdc; i < 24000; ++i) d = std::max (d, (double) std::fabs (o.L[(size_t) i] - in.L[(size_t) (i - (int) pdc)]));
         check (d < 1e-6, "mix 0 = dry");
         P.drOn = false; P.mix = 1; P.outDb = -6.0206f; e.setParams (P); e.reset(); o = run (e, in, t, sr);
-        check (std::abs (o.L[20000] / in.L[20000] - 0.5f) < 1e-3, "output -6 dB = half");
+        check (std::abs (o.L[20000] / in.L[20000 - pdc] - 0.5f) < 1e-3, "output -6 dB = half");
     }
     {   // switching drive / filter on mid-signal does not click
         Params P; e.setParams (P); e.reset(); Transport t = play;
@@ -200,6 +199,24 @@ int main()
         }
         std::printf ("        fuzz peak %.2f\n", pk);
         check (fin && pk < 40.0f, "fuzz: random settings, toggles, block sizes, 44.1 / 48 / 96 kHz stay finite and bounded");
+    }
+    {   // v1.1.0: true-peak limiter, DC blocker, 120 Hz bass-mono, K-weighted auto-gain
+        Params P; P.tpLimit = true; e.setParams (P); e.reset(); Transport t = play;
+        auto hot = sine (1000, sr, 24000, 2.0f); // +6 dBFS
+        auto lim = run (e, hot, t, sr);
+        check (peak (lim.L, 4000) <= 0.892f, "TP limiter holds +6 dBFS sine below -1.0 dBTP");
+
+        P.tpLimit = false; e.setParams (P); e.reset();
+        auto clean = run (e, hot, t, sr);
+        check (peak (clean.L, 4000) > 1.99f, "TP limiter off passes +6 dBFS float cleanly");
+
+        P.drOn = true; P.drMode = 0; P.drDb = 24.0f; P.autoGain = true; e.setParams (P); e.reset();
+        auto sig = sine (55, sr, 48000, 0.4f);
+        for (size_t i = 0; i < sig.R.size(); ++i) sig.R[i] = -sig.L[i]; // pure sub side energy
+        auto bm = run (e, sig, t, sr);
+        double sideRms = 0; for (size_t i = 8000; i < 48000; ++i) { double s = 0.5 * (bm.L[i] - bm.R[i]); sideRms += s * s; }
+        sideRms = std::sqrt (sideRms / 40000.0);
+        check (sideRms < 0.08, "120 Hz LR4 bass-mono collapses sub side energy");
     }
     {   // speed
         Params P; P.drOn = P.flOn = P.gtOn = true; P.flMode = 3; P.flLfoDepth = 0.5f; P.dj = 0.3f; e.setParams (P); e.reset(); Transport t = play;

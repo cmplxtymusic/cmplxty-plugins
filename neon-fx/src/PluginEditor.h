@@ -194,6 +194,8 @@ private:
     std::vector<std::unique_ptr<Section>> sections;
     juce::TextButton undoBtn { "UNDO" }, redoBtn { "REDO" };
     juce::TextButton presetPrev { "<" }, presetNext { ">" }, presetBtn { "Init" };   // preset browser
+    juce::TextButton autoGainBtn { "AUTO-GAIN" }, tpLimitBtn { "TP LIMIT -1 dBTP" }, bypassBtn { "BYPASS" };
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> autoGainAtt, tpLimitAtt, bypassAtt;
     std::unique_ptr<juce::FileChooser> chooser;
     int lastPresetChange = -1;
     juce::Rectangle<int> footerArea;
