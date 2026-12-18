@@ -158,6 +158,79 @@ int procTests()
     check (p2.loadFile (VocalAlignerProcessor::Which::guide, tmp).isEmpty() && std::fabs (p2.capturedSeconds (VocalAlignerProcessor::Which::guide) - 1.0) < 0.01, "44.1k stereo WAV loads as a 1 s guide at 48k");
     check (p2.loadFile (VocalAlignerProcessor::Which::dub, juce::File ("/nonexistent.wav")).isNotEmpty(), "bad file reports an error");
     tmp.deleteFile();
+    // ---- v1.2.0 tests: multi-dub lanes, custom names, sync pins, per-lane WAV drag-out, internal playback, v2 state ----
+    {
+        VocalAlignerProcessor mp;
+        mp.setPlayConfigDetails (2, 2, sr, bs);
+        mp.prepareToPlay (sr, bs);
+        mp.setLaneName (true, 0, "Lead Vox");
+        mp.setLaneName (false, 0, "Double L");
+        const int idx1 = mp.addDubLane ("Double R");
+        const int idx2 = mp.addDubLane ("Harmony High");
+        check (mp.numDubLanes() == 3 && idx1 == 1 && idx2 == 2, "multi-lane add works (3 dub lanes)");
+        check (mp.laneName (true, 0) == "Lead Vox" && mp.laneName (false, 1) == "Double R", "custom lane names stored");
+
+        std::vector<float> gM ((size_t) (4 * (int) sr)), d0 ((size_t) (4 * (int) sr)), d1 ((size_t) (4 * (int) sr)), d2 ((size_t) (4 * (int) sr));
+        phrase (gM, sr, false, 7); phrase (d0, sr, true, 7); phrase (d1, sr, true, 13); phrase (d2, sr, true, 29);
+        mp.testSetTakeStereo (VocalAlignerProcessor::Which::guide, gM, gM, 0, sr);
+        mp.testSetDubLane (0, d0, d0, 0, sr);
+        mp.testSetDubLane (1, d1, d1, 0, sr);
+        mp.testSetDubLane (2, d2, d2, 0, sr);
+        mp.startAlignAll();
+        check (mp.testWaitAlign (30000), "ALIGN ALL finishes");
+        check (mp.dubLaneHasAligned (0) && mp.dubLaneHasAligned (1) && mp.dubLaneHasAligned (2), "all 3 dub lanes aligned");
+
+        // Sync pin micro-adjustment on lane 0
+        const double dubAt2 = mp.lookupDubTimeForOutput (0, 2.0);
+        const int pinId = mp.addSyncPoint (0, dubAt2, 2.025, true);
+        check (pinId >= 0 && mp.testWaitAlign (30000), "sync pin add + re-align succeeds");
+        check (mp.getSyncPoints (0).size() == 1, "sync pin stored on lane 0");
+
+        // Per-lane WAV drag-out (beat-1 trimmed, named with sanitized lane name)
+        juce::String derr;
+        auto dragF = mp.exportDubLaneAligned (2, derr, true);
+        check (dragF.existsAsFile() && dragF.getFileName() == "VocalAligner_Harmony_High_Aligned.wav", "per-lane drag WAV named VocalAligner_Harmony_High_Aligned.wav");
+        {
+            juce::AudioFormatManager fm; fm.registerBasicFormats();
+            std::unique_ptr<juce::AudioFormatReader> r (fm.createReaderFor (dragF));
+            check (r != nullptr && r->lengthInSamples == (juce::int64) d2.size() && r->numChannels == 2, "drag WAV is stereo and beat-1 trimmed");
+        }
+        auto allDrag = mp.exportAllAlignedForDrag (derr);
+        check (allDrag.size() == 3, "exportAllAlignedForDrag returns all 3 aligned lanes");
+        for (const auto& fp : allDrag) juce::File (fp).deleteFile();
+
+        // Built-in internal playback (DAW stopped -> plays audio; DAW starts rolling -> auto-disengages!)
+        FakePlayHead ph2; ph2.playing = false; ph2.pos = 0;
+        mp.setPlayHead (&ph2);
+        mp.setInternalPlayheadSec (0.3);
+        mp.setInternalPlaying (true);
+        check (mp.isInternalPlaying(), "internal playback engages when DAW is stopped");
+        juce::AudioBuffer<float> pb (2, bs); pb.clear();
+        juce::MidiBuffer pm;
+        float intPeak = 0.0f;
+        for (int b = 0; b < 30; ++b)
+        {
+            pb.clear();
+            mp.processBlock (pb, pm);
+            intPeak = std::max (intPeak, pb.getMagnitude (0, 0, bs));
+        }
+        check (intPeak > 0.02f, "internal playback outputs audio while DAW is stopped");
+        ph2.playing = true; pb.clear(); mp.processBlock (pb, pm);
+        check (! mp.isInternalPlaying(), "internal playback auto-disengages when DAW transport rolls");
+        mp.setPlayHead (nullptr);
+
+        // v2 state round-trip preserves multi-lanes, names, mute/solo, and sync pins
+        mp.setLaneMuted (false, 1, true);
+        mp.setLaneSoloed (false, 2, true);
+        juce::MemoryBlock st2; mp.getStateInformation (st2);
+        VocalAlignerProcessor mp2; mp2.setPlayConfigDetails (2, 2, sr, bs); mp2.prepareToPlay (sr, bs);
+        mp2.setStateInformation (st2.getData(), (int) st2.getSize());
+        check (mp2.numDubLanes() == 3, "v2 state preserves 3 dub lanes");
+        check (mp2.laneName (true, 0) == "Lead Vox" && mp2.laneName (false, 2) == "Harmony High", "v2 state preserves custom names");
+        check (mp2.isLaneMuted (false, 1) && mp2.isLaneSoloed (false, 2), "v2 state preserves mute/solo");
+        check (mp2.getSyncPoints (0).size() == 1 && mp2.dubLaneHasAligned (2), "v2 state preserves sync pins and aligned audio");
+    }
+
     proc.setPlayHead (nullptr);
     std::printf (fails == 0 ? "PROC TESTS PASSED\n" : "%d PROC TEST(S) FAILED\n", fails);
     return fails;
@@ -194,19 +267,35 @@ int main (int argc, char** argv)
     }
     if (mode != "empty")
     {
-        std::vector<float> g ((size_t) (48000 * 6)), d (g.size());
-        phrase (g, 48000.0, false, 3); phrase (d, 48000.0, true, 3);
-        proc.testSetTake (VocalAlignerProcessor::Which::guide, g, 48000 * 8, 48000.0);
-        proc.testSetTake (VocalAlignerProcessor::Which::dub, d, 48000 * 8, 48000.0);
+        const double sr = 48000.0;
+        std::vector<float> g ((size_t) (sr * 6.0)), d0 (g.size()), d1 (g.size()), d2 (g.size());
+        phrase (g, sr, false, 3);
+        phrase (d0, sr, true, 3);
+        phrase (d1, sr, true, 17);
+        phrase (d2, sr, true, 41);
+        proc.setLaneName (true, 0, "Lead Vox");
+        proc.setLaneName (false, 0, "Double L");
+        proc.addDubLane ("Double R");
+        proc.addDubLane ("Harmony High");
+        proc.setActiveDub (0);
+        proc.testSetTakeStereo (VocalAlignerProcessor::Which::guide, g, g, (juce::int64) (sr * 8.0), sr);
+        proc.testSetDubLane (0, d0, d0, (juce::int64) (sr * 8.0), sr);
+        proc.testSetDubLane (1, d1, d1, (juce::int64) (sr * 8.0), sr);
+        proc.testSetDubLane (2, d2, d2, (juce::int64) (sr * 8.0), sr);
         proc.apvts.getParameter ("pitchOn")->setValueNotifyingHost (1.0f);
-        proc.startAlign(); proc.testWaitAlign (30000);
+        proc.startAlignAll(); proc.testWaitAlign (30000);
+        // Add realistic visible sync/warp pins for UI preview
+        proc.addSyncPoint (0, proc.lookupDubTimeForOutput (0, 1.85), 1.868, false);
+        proc.addSyncPoint (0, proc.lookupDubTimeForOutput (0, 4.10), 4.088, false);
+        proc.addSyncPoint (1, proc.lookupDubTimeForOutput (1, 2.75), 2.775, false);
+        proc.setInternalPlayheadSec (10.35);
     }
     if (mode.isEmpty() || mode == "presets") proc.presets.loadFactory (1);
     std::unique_ptr<juce::AudioProcessorEditor> ed (proc.createEditor());
     auto* e = dynamic_cast<VocalAlignerEditor*> (ed.get());
     ed->setVisible (true);
     if (mode == "big") ed->setSize (VocalAlignerProcessor::kBaseW * 3 / 2, VocalAlignerProcessor::kBaseH * 3 / 2);
-    if (mode == "banner") { va::upd::Info i; i.version = "1.1.0"; i.url = "https://cmplxty.music/plugins/vocal-aligner/"; i.notes = "Faster align, better breaths"; e->getPanel().demoBanner (i); }
+    if (mode == "banner") { va::upd::Info i; i.version = "1.2.0"; i.url = "https://cmplxty.music/plugins/vocal-aligner/"; i.notes = "Faster align, better breaths"; e->getPanel().demoBanner (i); }
     if (mode == "keys")
     {
         auto r = e->getPanel().auditKeyboard(); std::printf ("%s", r.toRawUTF8());

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(VocalAligner VERSION 1.1.0 LANGUAGES C CXX)
+project(VocalAligner VERSION 1.2.0 LANGUAGES C CXX)
 # Linux builds are for the tests only; the box sysroot has no libxi headers
 if(UNIX AND NOT APPLE)
     add_compile_definitions(JUCE_USE_XINPUT=0)
@@ -16,8 +16,9 @@ else()
     set(VA_VST3_AUTO_MANIFEST TRUE)
 endif()
 
-add_subdirectory(ext/JUCE EXCLUDE_FROM_ALL)
-add_subdirectory(ext/clap-juce-extensions EXCLUDE_FROM_ALL)
+set(VA_EXT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/ext" CACHE PATH "Path to ext/ containing JUCE and clap-juce-extensions")
+add_subdirectory("${VA_EXT_DIR}/JUCE" "${CMAKE_BINARY_DIR}/_ext/JUCE" EXCLUDE_FROM_ALL)
+add_subdirectory("${VA_EXT_DIR}/clap-juce-extensions" "${CMAKE_BINARY_DIR}/_ext/clap-juce-extensions" EXCLUDE_FROM_ALL)
 
 juce_add_plugin(VocalAligner
     COMPANY_NAME "CMPLXTY"

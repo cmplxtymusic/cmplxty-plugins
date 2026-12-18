@@ -1,5 +1,5 @@
 #pragma once
-// CMPLXTY Vocal Aligner v1.1.0 - offline alignment engine + shared DSP primitives (no JUCE, so dsp_test builds with a plain compiler).
+// CMPLXTY Vocal Aligner v1.2.0 - offline alignment engine + shared DSP primitives (no JUCE, so dsp_test builds with a plain compiler).
 //
 //   1. features:  10 ms frames, 24 log-spaced band energies (spectral shape, mean-removed) + loudness + loudness change
 //   2. timing:    dynamic time warping of dub frames onto guide frames inside a +/- "max shift" band, then the path is smoothed
@@ -233,11 +233,18 @@ struct TruePeakLimiter
     }
 };
 
+struct SyncPoint
+{
+    double dubTimeSec = 0.0;    // moment in the dub take (seconds from alignment start)
+    double targetTimeSec = 0.0; // desired moment on the guide/output timeline (seconds from alignment start)
+};
+
 struct Settings
 {
     float tightness = 0.7f;     // 0..1
     float maxShiftMs = 300.0f;  // DTW band half-width
     float pitchAmount = 0.0f;   // 0..1
+    std::vector<SyncPoint> syncPoints; // optional user warp anchor constraints (empty = pure auto-DTW)
 };
 
 // ---------------------------------------------------------------------------------------------------- small radix-2 FFT
@@ -411,6 +418,110 @@ inline std::vector<float> warpMap (const Features& g, const Features& d, const S
     return sm;
 }
 
+// Applies user sync/warp anchor points as hard constraints on top of the auto-DTW warp map.
+// Between pinned anchors, auto-DTW warp interpolates smoothly; outside anchors, residual tapers smoothly to 0
+// over a raised-cosine window so fixing one syllable never disturbs the rest of the phrase.
+inline void applySyncPoints (std::vector<float>& map, int gHop, int dFrames, int dHop, double sr,
+                             const std::vector<SyncPoint>& syncPoints)
+{
+    const int N = (int) map.size();
+    if (syncPoints.empty() || N < 2 || dFrames < 2 || gHop <= 0 || dHop <= 0 || sr < 1000.0) return;
+
+    struct Anchor { double outF; double dubF; double corr; };
+    std::vector<Anchor> anchors;
+    anchors.reserve (syncPoints.size());
+    const double framesPerSecG = sr / (double) gHop;
+    const double framesPerSecD = sr / (double) dHop;
+    for (const auto& sp : syncPoints)
+    {
+        if (! std::isfinite (sp.dubTimeSec) || ! std::isfinite (sp.targetTimeSec)) continue;
+        const double of = std::clamp (sp.targetTimeSec * framesPerSecG, 0.0, (double) (N - 1));
+        const double df = std::clamp (sp.dubTimeSec * framesPerSecD, 0.0, (double) (dFrames - 1));
+        anchors.push_back ({ of, df, 0.0 });
+    }
+    if (anchors.empty()) return;
+
+    std::sort (anchors.begin(), anchors.end(), [] (const Anchor& a, const Anchor& b) { return a.outF < b.outF; });
+    // Enforce strict monotonicity and minimum separation between anchors
+    std::vector<Anchor> clean;
+    clean.reserve (anchors.size());
+    for (const auto& a : anchors)
+    {
+        if (! clean.empty())
+        {
+            if (a.outF <= clean.back().outF + 0.5) continue;
+            if (a.dubF <= clean.back().dubF + 0.1) continue;
+        }
+        clean.push_back (a);
+    }
+    if (clean.empty()) return;
+
+    auto evalMap = [&] (double f) -> double
+    {
+        const int i = std::clamp ((int) std::floor (f), 0, N - 2);
+        const double fr = std::clamp (f - (double) i, 0.0, 1.0);
+        return (1.0 - fr) * (double) map[(size_t) i] + fr * (double) map[(size_t) (i + 1)];
+    };
+
+    for (auto& a : clean)
+        a.corr = a.dubF - evalMap (a.outF);
+
+    const double taperR = std::max (10.0, 0.5 * framesPerSecG); // 0.5 s raised-cosine taper outside pins
+    auto smoothstep = [] (double t) -> double
+    {
+        t = std::clamp (t, 0.0, 1.0);
+        return 0.5 - 0.5 * std::cos (kPiD * t);
+    };
+
+    std::vector<float> out ((size_t) N);
+    const int K = (int) clean.size();
+    for (int i = 0; i < N; ++i)
+    {
+        const double fi = (double) i;
+        double corr = 0.0;
+        if (fi <= clean.front().outF)
+        {
+            const double d = clean.front().outF - fi;
+            if (d < taperR) corr = clean.front().corr * (1.0 - smoothstep (d / taperR));
+        }
+        else if (fi >= clean.back().outF)
+        {
+            const double d = fi - clean.back().outF;
+            if (d < taperR) corr = clean.back().corr * (1.0 - smoothstep (d / taperR));
+        }
+        else
+        {
+            // Find enclosing anchors [k, k+1]
+            int k = 0;
+            while (k + 1 < K && clean[(size_t) (k + 1)].outF < fi) ++k;
+            const auto& a = clean[(size_t) k];
+            const auto& b = clean[(size_t) (k + 1)];
+            const double span = b.outF - a.outF;
+            if (span <= 2.0 * taperR)
+            {
+                const double t = smoothstep ((fi - a.outF) / std::max (1.0e-6, span));
+                corr = a.corr + t * (b.corr - a.corr);
+            }
+            else
+            {
+                const double da = fi - a.outF;
+                const double db = b.outF - fi;
+                if (da < taperR) corr = a.corr * (1.0 - smoothstep (da / taperR));
+                else if (db < taperR) corr = b.corr * (1.0 - smoothstep (db / taperR));
+            }
+        }
+        out[(size_t) i] = (float) std::clamp ((double) map[(size_t) i] + corr, 0.0, (double) (dFrames - 1));
+    }
+
+    // Keep monotonic without pulling anchor frames off their target
+    for (int n = 1; n < N; ++n)
+        out[(size_t) n] = std::max (out[(size_t) n], out[(size_t) n - 1] + 0.05f);
+    for (int n = 0; n < N; ++n)
+        out[(size_t) n] = std::clamp (out[(size_t) n], 0.0f, (float) (dFrames - 1));
+
+    map.swap (out);
+}
+
 // ---------------------------------------------------------------------------------------------------- pitch (YIN on a 4x decimated copy)
 inline std::vector<float> pitchTrack (const float* x, int n, double sr, int hop, int frames)
 {
@@ -496,6 +607,8 @@ inline StereoResult alignStereo (const float* guideMono, int ng, const float* co
     if (progress) progress (0.1f);
     R.map = warpMap (G, D, s, cancel, [&] (float p) { if (progress) progress (0.1f + p); });
     if (R.map.empty()) return R;
+    if (! s.syncPoints.empty())
+        applySyncPoints (R.map, G.hop, D.frames, D.hop, sr, s.syncPoints);
     R.hop = G.hop;
     const int N = G.frames;
     R.ratio.assign ((size_t) N, 1.0f);

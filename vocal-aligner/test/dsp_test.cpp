@@ -147,6 +147,66 @@ int main()
     auto R44 = align (g44.data(), (int) g44.size(), d44.data(), (int) d44.size(), 44100.0, s);
     CHECK (onsetError (onsets (g44, 44100.0), onsets (R44.audio, 44100.0)) < 12.0, "44.1 kHz aligned too");
 
+    // v1.1/v1.2 exact identity self-align null
+    {
+        double maxDiff = 0.0;
+        for (int i = 0; i < n; ++i) maxDiff = std::max (maxDiff, (double) std::fabs (I.audio[(size_t) i] - guide[(size_t) i]));
+        CHECK (maxDiff < 1e-6, "exact identity self-align null (max diff %.2e)", maxDiff);
+    }
+
+    // v1.2 SyncPoint micro-adjustment: pin at t = 2.0 s with +25 ms nudge shifts output around 2.0 s by +25 ms
+    // while keeping the rest of the phrase aligned and click-free.
+    {
+        const int nPin = (int) (4.0 * sr);
+        std::vector<float> pAudio ((size_t) nPin, 0.0f);
+        auto addPulse = [&] (double tSec)
+        {
+            const int c = (int) std::lround (tSec * sr);
+            const int dur = (int) (0.08 * sr);
+            for (int i = 0; i < dur && c + i < nPin; ++i)
+            {
+                const double env = std::sin (kPiD * (double) i / (double) dur);
+                pAudio[(size_t) (c + i)] += (float) (0.6 * env * std::sin (2.0 * kPiD * 300.0 * (double) i / sr));
+            }
+        };
+        addPulse (0.50);
+        addPulse (2.00);
+        addPulse (3.40);
+
+        Settings sp = s;
+        sp.syncPoints.push_back ({ 2.00, 2.025 }); // +25 ms nudge at t = 2.0 s
+        auto RP = align (pAudio.data(), nPin, pAudio.data(), nPin, sr, sp);
+        CHECK (RP.ok && (int) RP.audio.size() == nPin, "sync-point align succeeds");
+
+        auto findPeakTime = [&] (const std::vector<float>& x, double tLo, double tHi) -> double
+        {
+            const int i0 = std::max (0, (int) (tLo * sr));
+            const int i1 = std::min ((int) x.size(), (int) (tHi * sr));
+            // envelope centroid over the pulse
+            double wSum = 0.0, tSum = 0.0;
+            for (int i = i0; i < i1; ++i)
+            {
+                const double e = (double) x[(size_t) i] * (double) x[(size_t) i];
+                wSum += e; tSum += e * ((double) i / sr);
+            }
+            return wSum > 1e-12 ? (tSum / wSum) : 0.0;
+        };
+
+        const double tMidBefore = findPeakTime (pAudio, 1.90, 2.20);
+        const double tMidAfter  = findPeakTime (RP.audio, 1.90, 2.20);
+        const double shiftMidMs = (tMidAfter - tMidBefore) * 1000.0;
+        const double tEarlyDiffMs = std::fabs (findPeakTime (RP.audio, 0.40, 0.70) - findPeakTime (pAudio, 0.40, 0.70)) * 1000.0;
+        const double tLateDiffMs  = std::fabs (findPeakTime (RP.audio, 3.30, 3.60) - findPeakTime (pAudio, 3.30, 3.60)) * 1000.0;
+        CHECK (std::fabs (shiftMidMs - 25.0) < 3.0, "sync pin at 2.0 s nudges output by +25 ms (measured %+.1f ms)", shiftMidMs);
+        CHECK (tEarlyDiffMs < 2.0 && tLateDiffMs < 2.0, "rest of phrase stays aligned (early %.2f ms, late %.2f ms)", tEarlyDiffMs, tLateDiffMs);
+
+        // Verify click-free (no abnormal sample-to-sample jump)
+        double maxStep = 0.0;
+        for (int i = 1; i < nPin; ++i)
+            maxStep = std::max (maxStep, (double) std::fabs (RP.audio[(size_t) i] - RP.audio[(size_t) (i - 1)]));
+        CHECK (maxStep < 0.08, "sync-pin warp is click-free (max step %.4f)", maxStep);
+    }
+
     std::printf (fails == 0 ? "ALL DSP TESTS PASSED\n" : "%d DSP TEST(S) FAILED\n", fails);
     return fails == 0 ? 0 : 1;
 }
