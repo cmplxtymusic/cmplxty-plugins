@@ -22,6 +22,7 @@ const gr::PDef kParams[] = {
     { "mix",        "Mix",           'f', 0.0f, 1.0f, 0.001f, 1.0f, 0.5f, "%" },
     { "gain",       "Output",        'f', -24.0f, 12.0f, 0.1f, 1.0f, 0.0f, "dB" },
     { "bypass",     "Bypass",        'b', 0, 1, 1, 1, 0.0f, "" },
+    { "tpLimit",    "TP Limit",      'b', 0, 1, 1, 1, 0.0f, "" },
 };
 } // namespace
 
@@ -33,11 +34,12 @@ GranularProcessor::GranularProcessor()
       presets (apvts, &undoManager, "Granular")
 {
     bypassParam = dynamic_cast<juce::AudioParameterBool*> (apvts.getParameter ("bypass"));
-    presets.keepIds.addIfNotAlreadyThere ("bypass");   // presets never bypass / un-bypass
+    presets.keepIds.addIfNotAlreadyThere ("bypass");    // presets never bypass / un-bypass
+    presets.keepIds.addIfNotAlreadyThere ("tpLimit");   // presets preserve user's safety ceiling choice
     auto g = [this] (const char* id) { return apvts.getRawParameterValue (id); };
     pSize = g ("size"); pDens = g ("density"); pPos = g ("position"); pSpray = g ("spray"); pPitch = g ("pitch"); pSpread = g ("spread");
     pMode = g ("spreadMode"); pRev = g ("reverse"); pChaos = g ("chaos"); pShape = g ("shape"); pWidth = g ("width"); pFb = g ("feedback");
-    pTone = g ("tone"); pFreeze = g ("freeze"); pMix = g ("mix"); pGain = g ("gain");
+    pTone = g ("tone"); pFreeze = g ("freeze"); pMix = g ("mix"); pGain = g ("gain"); pTpLimit = g ("tpLimit");
     startTimerHz (2);
 }
 
@@ -55,14 +57,18 @@ gr::dsp::Params GranularProcessor::currentParams() const
     p.reverse = pRev->load(); p.chaos = pChaos->load(); p.shape = (gr::dsp::Shape) juce::jlimit (0, 3, (int) pShape->load());
     p.width = pWidth->load(); p.feedback = pFb->load(); p.toneHz = pTone->load();
     p.freeze = pFreeze->load() > 0.5f; p.mix = pMix->load(); p.gainDb = pGain->load();
+    p.tpLimit = pTpLimit->load() > 0.5f;
     return p;
 }
 
 void GranularProcessor::prepareToPlay (double sr, int maxBlock)
 {
-    bypass.prepare (sr, maxBlock, juce::jmax (1, getMainBusNumOutputChannels()), 0);
+    const double safeSr = sr > 0 ? sr : 48000.0;
     engine.setParams (currentParams());
-    engine.prepare (sr > 0 ? sr : 48000.0, juce::jmax (1, getTotalNumOutputChannels()));
+    engine.prepare (safeSr, juce::jmax (1, getTotalNumOutputChannels()));
+    const int lat = engine.latencySamples();
+    setLatencySamples (lat);
+    bypass.prepare (safeSr, maxBlock, juce::jmax (1, getMainBusNumOutputChannels()), lat);
 }
 
 void GranularProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi)

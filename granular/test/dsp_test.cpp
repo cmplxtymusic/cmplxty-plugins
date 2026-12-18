@@ -40,11 +40,22 @@ int main()
         Buf l ((size_t) SR, 0.0f), r = l; run (e, l, r);
         check (peak (l) < 1e-6 && peak (r) < 1e-6, "silence in, silence out");
     }
-    { // mix 0 -> dry passthrough
+    { // mix 0 -> dry passthrough (PDC-aligned, bit-exact)
         Params p = base; p.mix = 0.0f; Engine e; e.setParams (p); e.prepare (SR, 2);
+        const size_t lat = (size_t) e.latencySamples();
         Buf l = sine (1.0, 440, 0.3f), r = l, ref = l; run (e, l, r);
-        double err = 0; for (size_t i = 0; i < l.size(); ++i) err = std::max (err, (double) std::fabs (l[i] - ref[i]));
-        check (err < 1e-5, "mix 0 = dry signal, bit-near exact");
+        double err = 0; for (size_t i = lat; i < l.size(); ++i) err = std::max (err, (double) std::fabs (l[i] - ref[i - lat]));
+        check (lat == 44 && err < 1e-6, "mix 0 = dry signal (exact 44-sample PDC, bit-exact)");
+    }
+    { // +6 dBFS clean float headroom when tpLimit is off, and <= -1 dBTP when tpLimit is on
+        Params p = base; p.mix = 0.0f; p.tpLimit = false; Engine e; e.setParams (p); e.prepare (SR, 2);
+        const size_t lat = (size_t) e.latencySamples();
+        Buf l = sine (0.5, 1000, 2.0f), r = l, ref = l; run (e, l, r);
+        double err = 0; for (size_t i = lat; i < l.size(); ++i) err = std::max (err, (double) std::fabs (l[i] - ref[i - lat]));
+        check (err < 1e-5 && peak (l) > 1.99, "+6 dBFS float headroom passes cleanly when tpLimit is off");
+        p.tpLimit = true; e.setParams (p); e.reset();
+        Buf l2 = sine (0.5, 1000, 2.0f), r2 = l2; run (e, l2, r2);
+        check (peak (l2) <= 0.892, "tpLimit caps +6 dBFS sine below -1.0 dBTP");
     }
     { // wet output of a steady sine keeps its pitch (pitch 0) and level is sane
         Params p = wet (base); p.sizeMs = 80; p.density = 30; Engine e; e.setParams (p); e.prepare (SR, 2);
@@ -79,7 +90,7 @@ int main()
         Engine e; e.setParams (p); e.prepare (SR, 1);
         // input: sawtooth envelope noise-free DC ramp 0..1 repeating every 10 ms
         Buf l ((size_t) (1.0 * SR)), r;
-        for (size_t i = 0; i < l.size(); ++i) l[i] = 0.5f * (float) ((i % 480) / 480.0);
+        for (size_t i = 0; i < l.size(); ++i) l[i] = 0.5f * (float) ((i % 480) / 480.0 - 0.5);
         Buf in = l; r = l;
         float* c[1] = { l.data() }; Engine e1; e1.setParams (p); e1.prepare (SR, 1);
         for (size_t i = 0; i < l.size(); i += 256) { c[0] = l.data() + i; e1.process (c, (int) std::min ((size_t) 256, l.size() - i)); }
@@ -116,7 +127,10 @@ int main()
         Engine e; e.setParams (p); e.prepare (SR, 2);
         Buf l = noise (10.0, 0.7f, 3), r = noise (10.0, 0.7f, 4); run (e, l, r);
         std::printf ("      stress peak=%.3f\n", peak (l));
-        check (finite (l) && finite (r) && peak (l) < 2.0 && peak (r) < 2.0, "dense + feedback 0.95 + gain +12: finite and soft-limited (< 2)");
+        check (finite (l) && finite (r) && peak (l) < 16.0 && peak (r) < 16.0, "dense + feedback 0.95 + gain +12: finite and bounded (TP off)");
+        p.tpLimit = true; e.setParams (p); e.reset();
+        Buf l2 = noise (3.0, 0.7f, 3), r2 = noise (3.0, 0.7f, 4); run (e, l2, r2);
+        check (finite (l2) && finite (r2) && peak (l2) <= 0.90 && peak (r2) <= 0.90, "dense + feedback 0.95 + gain +12 + tpLimit: capped <= -1 dBTP");
     }
     { // feedback lengthens the tail (vs none), stays bounded and still decays
         auto tailOf = [] (float fb, double from, double to)

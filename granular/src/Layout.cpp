@@ -1,5 +1,5 @@
 // Granular: control layout + the grain display (buffer waveform, every live grain as a dot: x = where it reads in the buffer,
-// y = its pitch, size = its envelope, hollow = reversed), the position / spray window, input / output meters and the freeze state.
+// y = its pitch, size = its envelope, hollow = reversed), the position / spray window, input / output / GR meters and the freeze state.
 #include "PluginEditor.h"
 
 namespace grui
@@ -36,11 +36,11 @@ public:
         g.setColour (cBg); g.fillRoundedRectangle (getLocalBounds().toFloat(), 6.0f);
         g.setColour (cPri.withAlpha (0.25f)); g.drawRoundedRectangle (getLocalBounds().toFloat().reduced (0.5f), 6.0f, 1.0f);
         auto r = getLocalBounds().reduced (12, 10);
-        auto meters = r.removeFromRight (90); r.removeFromRight (14);
+        auto meters = r.removeFromRight (108); r.removeFromRight (14);
         auto readout = r.removeFromTop (30); r.removeFromTop (6);
 
         g.setFont (uiFont (24.0f, true)); g.setColour (cPri);
-        g.drawText (frz > 0.5f ? juce::String ("FROZEN") : juce::String (juce::roundToInt (P.sizeMs)) + " ms", readout.removeFromLeft (130), juce::Justification::centredLeft);
+        g.drawText (frz > 0.5f ? juce::String ("FROZEN") : juce::String (juce::roundToInt (P.sizeMs)) + " ms", readout.removeFromLeft (120), juce::Justification::centredLeft);
         g.setFont (uiFont (11.0f, true)); g.setColour (cDim);
         juce::String sub; sub << juce::String (P.density, P.density < 10 ? 1 : 0) << " GRAINS/S   " << grains << " ACTIVE   PITCH " << (P.pitch > 0.05f ? "+" : "") << juce::String (P.pitch, 1)
                               << " st   SPREAD " << juce::String (P.spread, 1) << " st   REVERSE " << juce::roundToInt (P.reverse * 100) << "%";
@@ -95,7 +95,7 @@ public:
         }
         g.setColour (cDim); g.setFont (uiFont (9.5f, true)); g.drawText ("GRAIN CLOUD   (FILLED = FORWARD, RING = REVERSE)", r.reduced (6, 3), juce::Justification::topRight);
 
-        // meters
+        // meters: IN, OUT, GR (top-down gain reduction bar for TP LIMIT)
         auto meter = [&] (juce::Rectangle<int> m, float lvl, const char* name)
         {
             g.setColour (cDim); g.setFont (uiFont (9.5f, true));
@@ -105,8 +105,22 @@ public:
             g.setColour (cSec.withAlpha (0.85f)); g.fillRect ((float) m.getX(), (float) m.getBottom() - hh, (float) m.getWidth(), hh);
             g.setColour (cPri); g.fillRect ((float) m.getX(), (float) m.getBottom() - hh, (float) m.getWidth(), juce::jmin (2.0f, hh));
         };
-        auto m1 = meters.removeFromLeft (40); meters.removeFromLeft (10);
-        meter (m1, inL, "IN"); meter (meters, outL, "OUT");
+        auto grMeter = [&] (juce::Rectangle<int> m, float grDbVal)
+        {
+            g.setColour (cDim); g.setFont (uiFont (9.5f, true));
+            g.drawText ("GR", m.removeFromBottom (14), juce::Justification::centred);
+            g.setColour (cGrid); g.fillRect (m);
+            const float frac = juce::jlimit (0.0f, 1.0f, grDbVal / 12.0f);
+            const float hh = frac * (float) m.getHeight();
+            if (hh > 0.5f)
+            {
+                g.setColour (cPri.withAlpha (0.85f));
+                g.fillRect ((float) m.getX(), (float) m.getY(), (float) m.getWidth(), hh);
+            }
+        };
+        auto m1 = meters.removeFromLeft (30); meters.removeFromLeft (9);
+        auto m2 = meters.removeFromLeft (30); meters.removeFromLeft (9);
+        meter (m1, inL, "IN"); meter (m2, outL, "OUT"); grMeter (meters, grDb);
         if (frz > 0.01f) { g.setColour (cPri.withAlpha (frz)); g.drawRect (getLocalBounds().reduced (3), 2); }
     }
 
@@ -126,7 +140,7 @@ public:
             d.pitch = P.pitch + (rnd.nextFloat() * 2.0f - 1.0f) * P.spread; d.amp = rnd.nextFloat(); d.rev = rnd.nextFloat() < P.reverse;
             if (rnd.nextFloat() < 0.6f) d.age = -1.0f;
         }
-        grains = 26; inL = 0.3f; outL = 0.25f; demoFrz = 0.0f; demo = true; repaint();
+        grains = 26; inL = 0.35f; outL = 0.30f; grDb = 1.8f; demoFrz = 0.0f; demo = true; repaint();
     }
 
 private:
@@ -143,6 +157,7 @@ private:
         }
         grains = e.activeGrains.load (std::memory_order_relaxed);
         inL = std::max (proc.inLevel(), inL * 0.85f); outL = std::max (proc.outLevel(), outL * 0.85f);
+        grDb = std::max (proc.tpGrDb(), grDb * 0.85f);
         repaint();
     }
     struct Dot { float age = -1, pitch = 0, amp = 0; bool rev = false; };
@@ -150,7 +165,7 @@ private:
     std::vector<float> wave = std::vector<float> ((size_t) gr::dsp::kPeakBins, 0.0f);
     std::array<Dot, gr::dsp::kMaxGrains> dots {};
     int grains = 0;
-    float inL = 0, outL = 0, demoFrz = 0;
+    float inL = 0, outL = 0, grDb = 0, demoFrz = 0;
     bool demo = false;
 };
 } // namespace

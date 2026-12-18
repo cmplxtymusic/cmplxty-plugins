@@ -78,7 +78,8 @@ int procTests()
     {   // mix 0 = dry
         GranularProcessor proc; proc.setRateAndBufferSizeDetails (sr, bs); proc.prepareToPlay (sr, bs);
         set (proc, "mix", 0.0f);
-        auto y = runProc (proc, x, 2); double d = 0; for (size_t i = 24000; i < y.size(); ++i) d = std::max (d, (double) std::fabs (y[i] - x[i]));
+        const size_t lat = (size_t) proc.getLatencySamples();
+        auto y = runProc (proc, x, 2); double d = 0; for (size_t i = 24000; i < y.size(); ++i) d = std::max (d, (double) std::fabs (y[i] - x[i - lat]));
         check (d < 1e-5, "mix 0 = dry signal");
     }
     {   // every factory preset: loads, sounds, stays finite and bounded, at 44.1 / 48 / 96 kHz

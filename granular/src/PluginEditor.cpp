@@ -383,6 +383,19 @@ Panel::Panel (GranularProcessor& p, juce::AudioProcessorEditor& o) : proc (p), o
     undoBtn.onClick = [this] { proc.undoManager.undo(); };
     redoBtn.onClick = [this] { proc.undoManager.redo(); };
 
+    for (auto* b : { &tpLimitBtn, &bypassBtn })
+    {
+        b->setClickingTogglesState (true);
+        b->setLookAndFeel (&look); addAndMakeVisible (*b);
+        b->setWantsKeyboardFocus (false); b->setMouseClickGrabsKeyboardFocus (false);
+    }
+    tpLimitBtn.setTooltip ("8x polyphase-sinc lookahead true-peak ceiling (-1.0 dBTP)");
+    bypassBtn.setTooltip ("Smooth click-free bypass");
+    tpLimitAtt = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment> (proc.apvts, "tpLimit", tpLimitBtn);
+    bypassAtt  = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment> (proc.apvts, "bypass", bypassBtn);
+    paramOf.push_back ({ &tpLimitBtn, "tpLimit" });
+    paramOf.push_back ({ &bypassBtn, "bypass" });
+
     for (auto* b : { &presetPrev, &presetBtn, &presetNext })
     {
         b->setLookAndFeel (&look); addAndMakeVisible (*b);
@@ -432,6 +445,7 @@ Panel::~Panel()
     for (auto& t : togs) { t->button.setLookAndFeel (nullptr); t->label.setLookAndFeel (nullptr); }
     for (auto& s : sections) { s->power.setLookAndFeel (nullptr); s->label.setLookAndFeel (nullptr); }
     undoBtn.setLookAndFeel (nullptr); redoBtn.setLookAndFeel (nullptr);
+    tpLimitBtn.setLookAndFeel (nullptr); bypassBtn.setLookAndFeel (nullptr);
     for (auto* b : { &presetPrev, &presetBtn, &presetNext }) b->setLookAndFeel (nullptr);
     banner.setLookAndFeel (nullptr);
 }
@@ -743,13 +757,18 @@ void Panel::paint (juce::Graphics& g)
     g.setColour (juce::Colours::white.withAlpha (0.015f));
     for (int y = 0; y < getHeight(); y += 4) g.fillRect (0, y, getWidth(), 1);
     g.setColour (kPri);
-    g.setFont (uiFont (24.0f, true));
-    g.drawText (sp.title, 16, 7, 420, 32, juce::Justification::centredLeft);
-    g.setColour (kSec);
-    g.fillRect (16, 42, 150, 2);
-    g.setColour (kPri); g.fillRect (166, 42, 24, 2);
-    g.setColour (kDim); g.setFont (uiFont (10.5f, true));
-    g.drawText (sp.subtitle, 200, 36, 300, 12, juce::Justification::centredLeft);
+    g.setFont (uiFont (22.0f, true));
+    g.drawText (sp.title, 16, 8, 218, 28, juce::Justification::centredLeft);
+    // 1.1.0 version badge pill
+    {
+        const juce::Rectangle<float> badge (236.0f, 12.0f, 44.0f, 22.0f);
+        g.setColour (kPanel); g.fillRoundedRectangle (badge, 4.0f);
+        g.setColour (kPri.withAlpha (0.28f)); g.drawRoundedRectangle (badge, 4.0f, 1.0f);
+        g.setColour (kSec); g.setFont (uiFont (10.5f, true));
+        g.drawText (GR_VERSION_STRING, badge.toNearestInt(), juce::Justification::centred);
+    }
+    g.setColour (kDim); g.setFont (uiFont (10.0f, true));
+    g.drawText (sp.subtitle, 16, 38, 340, 13, juce::Justification::centredLeft);
 
     for (auto& s : sections)
     {
@@ -764,9 +783,9 @@ void Panel::paint (juce::Graphics& g)
     // footer: version, notes, update switch
     g.setFont (uiFont (11.0f));
     g.setColour (kDim.withAlpha (0.8f));
-    g.drawText (juce::String ("v") + GR_VERSION_STRING + "  -  free, GPLv3  -  cmplxty.music", footerArea.getX() + 16, footerArea.getY(), 230, footerArea.getHeight(), juce::Justification::centredLeft);
-    g.setColour (footerNote.isNotEmpty() ? kSec.withAlpha (0.9f) : kDim);
-    g.drawFittedText (footerNote, footerArea.getX() + 250, footerArea.getY(), footerArea.getWidth() - 250 - 210, footerArea.getHeight(), juce::Justification::centredLeft, 1);
+    const juce::String baseFoot = juce::String ("v") + GR_VERSION_STRING + " | 4-PT HERMITE + ANTI-ALIASED MIPMAP | " + juce::String (proc.latencySamples()) + " smp PDC | 150 Hz BASS-MONO | cmplxty.music";
+    g.setColour (footerNote.isNotEmpty() ? kSec.withAlpha (0.9f) : kDim.withAlpha (0.85f));
+    g.drawFittedText (footerNote.isNotEmpty() ? footerNote : baseFoot, footerArea.getX() + 16, footerArea.getY(), footerArea.getWidth() - 220, footerArea.getHeight(), juce::Justification::centredLeft, 1);
     auto ul = updateLinkBounds();
     g.setColour (updatesOn ? kPri.withAlpha (0.85f) : kDim);
     g.drawText (updatesOn ? "UPDATE CHECK: ON" : "UPDATE CHECK: OFF", ul, juce::Justification::centredRight);
@@ -814,9 +833,10 @@ void Panel::resized()
         }
         if (ss.powerId != nullptr) s->power.setBounds (ss.area.getRight() - 50, ss.area.getY() + 4, 42, 16);
     }
-    undoBtn.setBounds (W - 128, 12, 56, 24); redoBtn.setBounds (W - 68, 12, 56, 24);
-    presetPrev.setBounds (452, 12, 26, 24); presetBtn.setBounds (482, 12, 236, 24); presetNext.setBounds (722, 12, 26, 24);
-    banner.setBounds (W - 136 - 392, 9, 392, 28);
+    presetPrev.setBounds (292, 11, 24, 24); presetBtn.setBounds (320, 11, 188, 24); presetNext.setBounds (512, 11, 24, 24);
+    undoBtn.setBounds (546, 11, 48, 24); redoBtn.setBounds (598, 11, 48, 24);
+    tpLimitBtn.setBounds (656, 11, 144, 24); bypassBtn.setBounds (808, 11, 76, 24);
+    banner.setBounds (292, 9, 354, 28);
     popup.setBounds (getLocalBounds());
 }
 
