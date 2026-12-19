@@ -126,6 +126,7 @@
     X (rvDark, "Reverb Dark", 'f', 0.0f, 1.0f, 0.01f, 1.0f, 0.5f, "%", "") \
     X (rvMix, "Reverb Mix", 'f', 0.0f, 1.0f, 0.01f, 1.0f, 0.25f, "%", "") \
     X (keepSmp, "Keep My Sample", 'b', 0.0f, 1.0f, 1.0f, 1.0f, 1.0f, "", "") \
+    X (tpLimit, "TP Limit", 'b', 0.0f, 1.0f, 1.0f, 1.0f, 1.0f, "", "") \
     X (bypass, "Bypass", 'b', 0.0f, 1.0f, 1.0f, 1.0f, 0.0f, "", "")
 
 namespace slt::pid

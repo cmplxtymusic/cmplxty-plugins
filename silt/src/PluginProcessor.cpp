@@ -142,6 +142,7 @@ slt::Params SiltProcessor::currentParams() const
     P.cpOn = B (cpOn); P.cpThr = val (cpThr); P.cpRatio = val (cpRatio); P.cpGain = val (cpGain);
     P.dlOn = B (dlOn); P.dlTime = I (dlTime); P.dlFb = val (dlFb); P.dlMix = val (dlMix);
     P.rvOn = B (rvOn); P.rvSize = val (rvSize); P.rvDark = val (rvDark); P.rvMix = val (rvMix);
+    P.tpLimit = B (tpLimit);
     return P;
 }
 

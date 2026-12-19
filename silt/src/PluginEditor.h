@@ -217,6 +217,8 @@ private:
     std::vector<std::unique_ptr<Tog>> togs;
     std::vector<std::unique_ptr<Section>> sections;
     juce::TextButton undoBtn { "UNDO" }, redoBtn { "REDO" };
+    juce::TextButton tpLimitBtn { "TP LIMIT -1 dBTP" };
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> tpLimitAtt;
     juce::Rectangle<int> footerArea;
     sltui::PopupOverlay popup;
     sltui::UpdateBanner banner;

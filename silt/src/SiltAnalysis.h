@@ -403,6 +403,13 @@ struct Source
     std::vector<float> onsetStr;
     std::vector<float> rms; int rmsHop = 256; float rmsRef = 0.1f;   // RMS per hop (512 window) and the mean level of the loud part
     std::array<float, 1024> overL {}, overR {};   // peak overview for the display
+    struct MipLevel { std::vector<float> L, R; };
+    std::array<MipLevel, 4> mips;           // brickwall anti-aliased mipmaps for upward pitch shifts
+    const float* mipL (int lvl) const noexcept { return (lvl > 0 && lvl <= 4 && ! mips[(size_t) (lvl - 1)].L.empty()) ? mips[(size_t) (lvl - 1)].L.data() : audio->L.data(); }
+    const float* mipR (int lvl) const noexcept {
+        if (lvl > 0 && lvl <= 4 && ! mips[(size_t) (lvl - 1)].R.empty()) return mips[(size_t) (lvl - 1)].R.data();
+        return audio->stereo() ? audio->R.data() : audio->L.data();
+    }
     float peak = 0;
     float seconds() const { return audio ? (float) (audio->len() / audio->rate) : 0.0f; }
     int len() const { return audio ? audio->len() : 0; }
@@ -430,6 +437,70 @@ struct Source
         const int a = *(it - 1), b = *it; return (pos - a) <= (b - pos) ? a : b;
     }
 };
+
+
+// Overlap-add FFT brickwall low-pass filter for anti-aliased upward pitch-shifting mipmaps.
+// Uses N=4096, 50% overlap Hann window (exact COLA unity sum) with smooth cosine transition over 2% of Nyquist.
+inline std::vector<float> brickwallLowpass (const std::vector<float>& x, float cutoffFracNyq)
+{
+    const int n = (int) x.size();
+    std::vector<float> y ((size_t) n, 0.0f);
+    if (n <= 0) return y;
+    constexpr int N = 4096, hop = N / 2, half = N / 2;
+    std::vector<float> win ((size_t) N);
+    for (int i = 0; i < N; ++i) win[(size_t) i] = 0.5f - 0.5f * std::cos (6.28318530718f * (float) i / (float) N);
+    std::vector<float> mask ((size_t) (half + 1), 0.0f);
+    const float fc = std::clamp (cutoffFracNyq, 0.02f, 0.98f) * (float) half;
+    const float tw = std::max (8.0f, 0.02f * (float) half);
+    const float f0 = std::max (0.0f, fc - tw);
+    for (int k = 0; k <= half; ++k)
+    {
+        if ((float) k <= f0) mask[(size_t) k] = 1.0f;
+        else if ((float) k < fc) mask[(size_t) k] = 0.5f * (1.0f + std::cos (3.14159265359f * ((float) k - f0) / (fc - f0)));
+        else mask[(size_t) k] = 0.0f;
+    }
+    std::vector<std::complex<float>> buf ((size_t) N);
+    const float invN = 1.0f / (float) N;
+    for (int pos = -hop; pos < n; pos += hop)
+    {
+        for (int i = 0; i < N; ++i)
+        {
+            const int idx = pos + i;
+            const float v = (idx >= 0 && idx < n) ? x[(size_t) idx] : 0.0f;
+            buf[(size_t) i] = { v * win[(size_t) i], 0.0f };
+        }
+        detail::fft (buf);
+        buf[0] *= mask[0];
+        buf[half] *= mask[half];
+        for (int k = 1; k < half; ++k)
+        {
+            const float m = mask[(size_t) k];
+            buf[(size_t) k] *= m;
+            buf[(size_t) (N - k)] *= m;
+        }
+        for (auto& c : buf) c = std::conj (c);
+        detail::fft (buf);
+        for (int i = 0; i < N; ++i)
+        {
+            const int idx = pos + i;
+            if (idx >= 0 && idx < n) y[(size_t) idx] += buf[(size_t) i].real() * invN;
+        }
+    }
+    return y;
+}
+
+inline void buildMipmaps (Source& s)
+{
+    static constexpr float kCutoffs[4] = { 0.69f, 0.48f, 0.242f, 0.118f };
+    if (! s.audio || s.audio->len() < 16) { for (auto& m : s.mips) { m.L.clear(); m.R.clear(); } return; }
+    const Audio& a = *s.audio;
+    for (int k = 0; k < 4; ++k)
+    {
+        s.mips[(size_t) k].L = brickwallLowpass (a.L, kCutoffs[k]);
+        if (a.stereo()) s.mips[(size_t) k].R = brickwallLowpass (a.R, kCutoffs[k]);
+        else s.mips[(size_t) k].R.clear();
+    }
+}
 
 inline void analyseOnsets (Source& s, float sens)
 {
@@ -486,6 +557,7 @@ inline void analyse (Source& s, float onsetSens)
         for (int i = i0; i < std::min (n, i1); ++i) { pl = std::max (pl, std::fabs (a.L[(size_t) i])); pr = std::max (pr, std::fabs (a.at (1, i))); }
         s.overL[(size_t) k] = pl; s.overR[(size_t) k] = pr; s.peak = std::max (s.peak, std::max (pl, pr));
     }
+    buildMipmaps (s);
 }
 
 // ------------------------------------------------------------------------------------------------ slices

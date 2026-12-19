@@ -396,6 +396,11 @@ Panel::Panel (SiltProcessor& p, juce::AudioProcessorEditor& o) : proc (p), owner
     }
     undoBtn.onClick = [this] { proc.undoManager.undo(); };
     redoBtn.onClick = [this] { proc.undoManager.redo(); };
+    tpLimitBtn.setClickingTogglesState (true);
+    tpLimitBtn.setLookAndFeel (&look); addAndMakeVisible (tpLimitBtn);
+    tpLimitBtn.setWantsKeyboardFocus (false); tpLimitBtn.setMouseClickGrabsKeyboardFocus (false);
+    tpLimitAtt = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment> (proc.apvts, "tpLimit", tpLimitBtn);
+    registerParam (tpLimitBtn, "tpLimit");
 
     addChildComponent (banner);
     banner.setLookAndFeel (&look);
@@ -443,7 +448,7 @@ Panel::~Panel()
     for (auto& c : combos) { c->box.setLookAndFeel (nullptr); c->label.setLookAndFeel (nullptr); }
     for (auto& t : togs) { t->button.setLookAndFeel (nullptr); t->label.setLookAndFeel (nullptr); }
     for (auto& s : sections) { s->power.setLookAndFeel (nullptr); s->label.setLookAndFeel (nullptr); }
-    undoBtn.setLookAndFeel (nullptr); redoBtn.setLookAndFeel (nullptr);
+    undoBtn.setLookAndFeel (nullptr); redoBtn.setLookAndFeel (nullptr); tpLimitBtn.setLookAndFeel (nullptr);
     banner.setLookAndFeel (nullptr);
     presetBar.setLookAndFeel (nullptr);
 }
@@ -741,7 +746,15 @@ void Panel::paint (juce::Graphics& g)
     for (int y = 0; y < getHeight(); y += 4) g.fillRect (0, y, getWidth(), 1);
     g.setColour (kPri);
     g.setFont (uiFont (24.0f, true));
-    g.drawText (sp.title, 16, 7, 420, 32, juce::Justification::centredLeft);
+    g.drawText (sp.title, 16, 7, 200, 32, juce::Justification::centredLeft);
+    // crisp monochrome version badge
+    {
+        const juce::Rectangle<float> badge (176.0f, 14.0f, 44.0f, 17.0f);
+        g.setColour (kPanel); g.fillRoundedRectangle (badge, 4.0f);
+        g.setColour (kPri.withAlpha (0.45f)); g.drawRoundedRectangle (badge.reduced (0.5f), 4.0f, 1.0f);
+        g.setColour (kPri); g.setFont (uiFont (10.5f, true));
+        g.drawText (SLT_VERSION_STRING, badge.toNearestInt(), juce::Justification::centred);
+    }
     g.setColour (kSec);
     g.fillRect (16, 42, 150, 2);
     g.setColour (kPri); g.fillRect (166, 42, 24, 2);
@@ -822,6 +835,7 @@ void Panel::resized()
         }
         if (ss.powerId != nullptr) s->power.setBounds (ss.area.getRight() - 50, ss.area.getY() + 4, 42, 16);
     }
+    tpLimitBtn.setBounds (W - 136 - 360 - 150, 11, 138, 24);
     undoBtn.setBounds (W - 128, 12, 56, 24); redoBtn.setBounds (W - 68, 12, 56, 24);
     banner.setBounds (W - 136 - 392, 9, 392, 28);
     presetBar.setBounds (W - 136 - 360, 10, 352, 26);

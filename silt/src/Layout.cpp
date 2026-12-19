@@ -159,7 +159,7 @@ public:
         g.setFont (uiFont (12.0f, true)); g.setColour (cPri);
         g.drawText ("A  " + proc.sampleName (0).toUpperCase(), nameA, juce::Justification::centredLeft, true);
         g.setFont (uiFont (11.0f)); g.setColour (cSec);
-        g.drawText ("ROOT " + proc.rootDescription(), rootText, juce::Justification::centredLeft, true);
+        g.drawText ("ROOT: " + (proc.rootDescription().startsWithIgnoreCase ("Root ") ? proc.rootDescription().substring (5) : proc.rootDescription()), rootText, juce::Justification::centredLeft, true);
         g.setColour (cDim); g.drawText ("KEEP MY SAMPLE", keepLabel, juce::Justification::centredRight);
         g.drawText ("MOD  drag to a knob:", chipLabel, juce::Justification::centredLeft);
         const auto& e = proc.engine();

@@ -19,7 +19,7 @@ inline float num (const juce::String& s)
 {
     const auto t = s.trim().toLowerCase();
     const float v = t.retainCharacters ("0123456789.-+").getFloatValue();
-    return (t.endsWithChar ('k') || t.endsWith ("khz")) ? v * 1000.0f : v;
+    return (t.endsWithChar ('k') || t.endsWith ("khz") || t.contains ("k hz")) ? v * 1000.0f : v;
 }
 // MIDI note names with C3 = 60 (the CMPLXTY / Ableton convention; FL Studio calls the same key C5)
 inline juce::String noteText (float v)

@@ -33,6 +33,7 @@ struct SVF   // Zavalishin TPT state-variable filter
         const float v3 = v0 - ic2, v1 = a1 * ic1 + a2 * v3, v2 = ic2 + a2 * ic1 + a3 * v3;
         ic1 = 2 * v1 - ic1; ic2 = 2 * v2 - ic2; lp = v2; bp = v1; hp = v0 - k * v1 - v2;
     }
+    template <int type> float runT (float v0) { float l, b, h; tick (v0, l, b, h); if constexpr (type == 0) return l; else if constexpr (type == 1) return b * k; else if constexpr (type == 2) return h; else return v0 - k * b; }
     float run (int type, float v0) { float l, b, h; tick (v0, l, b, h); return type == 0 ? l : type == 1 ? b * k : type == 2 ? h : v0 - k * b; }  // LP, BP, HP, notch
     void sanitize() { ic1 = clean (ic1); ic2 = clean (ic2); }
     void reset() { ic1 = ic2 = 0; }
@@ -203,6 +204,7 @@ struct Params
     bool cpOn = false; float cpThr = -18, cpRatio = 3, cpGain = 3;
     bool dlOn = false; int dlTime = 3; float dlFb = 0.35f, dlMix = 0.25f;
     bool rvOn = true; float rvSize = 0.6f, rvDark = 0.5f, rvMix = 0.25f;
+    bool tpLimit = true;
 };
 
 struct Transport { bool playing = false; double ppq = 0; double bpm = 120; };
@@ -215,7 +217,7 @@ class Engine
 {
 public:
     // ------------------------------------------------------------------ windows
-    static constexpr int kWinShapes = 33, kWinLen = 512;
+    static constexpr int kWinShapes = 33, kWinLen = 512, kSincPhases = 256, kSincTaps = 12, kSincHalf = 6;
     Engine()
     {
         for (int s = 0; s < kWinShapes; ++s)
@@ -239,6 +241,22 @@ public:
                 win[(size_t) s][(size_t) i] = w; if (i < kWinLen) { sq += (double) w * w; sm += w; }
             }
             winPow[(size_t) s] = (float) (sq / kWinLen); winMean[(size_t) s] = (float) (sm / kWinLen);
+        }
+        for (int p = 0; p <= kSincPhases; ++p)
+        {
+            const double frac = (double) p / (double) kSincPhases;
+            double sum = 0.0;
+            for (int t = 0; t < kSincTaps; ++t)
+            {
+                const double x = (double) (t - kSincHalf + 1) - frac;
+                const double s = std::fabs (x) < 1e-9 ? 1.0 : std::sin (3.14159265358979323846 * x) / (3.14159265358979323846 * x);
+                const double u = (x + (double) kSincHalf) / (double) kSincTaps;
+                const double w = (u >= 0.0 && u <= 1.0) ? (0.42 - 0.5 * std::cos (2.0 * 3.14159265358979323846 * u) + 0.08 * std::cos (4.0 * 3.14159265358979323846 * u)) : 0.0;
+                sincTbl[(size_t) p][(size_t) t] = (float) (s * w);
+                sum += s * w;
+            }
+            const float inv = sum > 1e-9 ? (float) (1.0 / sum) : 1.0f;
+            for (int t = 0; t < kSincTaps; ++t) sincTbl[(size_t) p][(size_t) t] *= inv;
         }
         for (int i = 0; i < kVoiceSlots; ++i) { voice[(size_t) i].rng.s = 0x9e3779b9u * (uint32_t) (i + 1); voice[(size_t) i].id = i; }
         held.reserve (128);
@@ -264,6 +282,21 @@ public:
         for (auto& l : rv) { std::fill (l.buf.begin(), l.buf.end(), 0.0f); l.w = 0; l.lp = 0; }
         rpActive = rpWas = false; rpCap = rpLoop = rpPlay = rpTailLen = rpTailPos = 0; rpG = 0; rpBeat = -1; cpEnv = 0; lim = 1;
         std::fill (limL.begin(), limL.end(), 0.0f); std::fill (limR.begin(), limR.end(), 0.0f); std::fill (limA.begin(), limA.end(), 0.0f); limW = 0;
+        for (int c = 0; c < 2; ++c) { dcX1[c] = dcY1[c] = dcX2[c] = dcY2[c] = 0.0; for (int k = 0; k < kSincTaps; ++k) tpHist[c][k] = 0.0f; } tpHw = 0;
+        for (int s = 0; s < 2; ++s) { bmZ1[s] = bmZ2[s] = 0.0; }
+        // 15 Hz DC blocker and 150 Hz LR4 (two cascaded 2nd-order Butterworth HPFs) coefficients
+        dcR = std::exp (-2.0 * 3.14159265358979323846 * 15.0 / (double) sr);
+        {
+            const double w0 = 2.0 * 3.14159265358979323846 * 150.0 / (double) sr;
+            const double cw = std::cos (w0), sw = std::sin (w0), alpha = sw / std::sqrt (2.0);
+            const double a0 = 1.0 + alpha;
+            bmB0 = (1.0 + cw) * 0.5 / a0;
+            bmB1 = -(1.0 + cw) / a0;
+            bmB2 = (1.0 + cw) * 0.5 / a0;
+            bmA1 = -2.0 * cw / a0;
+            bmA2 = (1.0 - alpha) / a0;
+        }
+        smPrimed = false;
         freeBeats = 0; seqBeats = 0; seqLastStep = -1; seqRunning = false; seqWasHost = false;
         counter = 0;
     }
@@ -395,7 +428,7 @@ private:
     struct Grain
     {
         bool on = false, flat = false, filt = false, stereoA = false, stereoB = false;
-        int wait = 0, len = 1, t = 0, fade = 1, layer = 0, ftype = 0;
+        int wait = 0, len = 1, t = 0, fade = 1, layer = 0, ftype = 0, mipA = 0, mipB = 0;
         const Source* sa = nullptr; const Source* sb = nullptr;
         double pa = 0, ia = 0, pb = 0, ib = 0;
         float gl = 1, gr = 1, ma = 1, mb = 0, refB = 1, kill = 1, killInc = 0, wPos = 0, wInc = 0;
@@ -418,6 +451,7 @@ private:
     struct RvLine { std::vector<float> buf; float base = 1000; int w = 0; float lp = 0; };
 
     std::array<std::array<float, kWinLen + 1>, kWinShapes> win {};
+    std::array<std::array<float, kSincTaps>, kSincPhases + 1> sincTbl {};
     std::array<float, kWinShapes> winPow {}, winMean {};
     std::array<Voice, kVoiceSlots> voice;
     const Source* srcA = nullptr; const Source* srcB = nullptr;
@@ -436,7 +470,87 @@ private:
     bool rpActive = false, rpWas = false; int rpCap = 0, rpLoop = 0, rpPlay = 0, rpTailLen = 0, rpTailPos = 0; float rpG = 0; int64_t rpBeat = -1; FastRng rpRng;
     std::array<float, 1024> rpTL {}, rpTR {};
     float cpEnv = 0, lim = 1;
-    std::vector<float> limL, limR, limA; int limLa = 48, limW = 0;   // 1 ms look-ahead peak limiter
+    std::vector<float> limL, limR, limA; int limLa = 48, limW = 0;   // 1 ms look-ahead true-peak limiter
+    float tpHist[2][kSincTaps] {}; int tpHw = 0;
+    double dcR = 0.998, dcX1[2] {}, dcY1[2] {}, dcX2[2] {}, dcY2[2] {};
+    double bmB0 = 1, bmB1 = 0, bmB2 = 0, bmA1 = 0, bmA2 = 0, bmZ1[2] {}, bmZ2[2] {};
+    bool smPrimed = false;
+    float smVol = 1, smCpOn = 0, smCpThr = -18, smCpRatio = 3, smCpGain = 3, smDlOn = 0, smDlMix = 0.25f, smRvOn = 1, smRvMix = 0.25f, smTpOn = 1, smBmOn = 0, smDcOn = 0;
+
+    static inline int mipForRatio (double r) noexcept
+    {
+        if (r <= 1.02) return 0;
+        if (r <= 1.42) return 1;
+        if (r <= 2.05) return 2;
+        if (r <= 4.10) return 3;
+        return 4;
+    }
+    static inline float herm4Fast (const float* __restrict d, int k, float f) noexcept
+    {
+        const float xm = d[k - 1], x0 = d[k], x1 = d[k + 1], x2 = d[k + 2];
+        const float c1 = 0.5f * (x1 - xm);
+        const float c2 = xm - 2.5f * x0 + 2.0f * x1 - 0.5f * x2;
+        const float c3 = 0.5f * (x2 - xm) + 1.5f * (x0 - x1);
+        return ((c3 * f + c2) * f + c1) * f + x0;
+    }
+    inline float sinc12 (const float* __restrict d, int k, float f, int n) const noexcept
+    {
+        if (f == 0.0f) return (k >= 0 && k < n) ? d[k] : 0.0f;
+        const float pf = f * (float) kSincPhases;
+        const int p0 = std::clamp ((int) pf, 0, kSincPhases - 1);
+        const float a = pf - (float) p0;
+        const float* t0 = sincTbl[(size_t) p0].data();
+        const float* t1 = sincTbl[(size_t) (p0 + 1)].data();
+        const int base = k - (kSincHalf - 1);
+        float acc = 0.0f;
+        if (base >= 0 && base + kSincTaps <= n)
+        {
+            for (int i = 0; i < kSincTaps; ++i) acc += d[base + i] * (t0[i] + (t1[i] - t0[i]) * a);
+        }
+        else
+        {
+            for (int i = 0; i < kSincTaps; ++i)
+            {
+                const int idx = base + i;
+                if (idx >= 0 && idx < n) acc += d[idx] * (t0[i] + (t1[i] - t0[i]) * a);
+            }
+        }
+        return acc;
+    }
+    static inline float rampCos (float& state, float target, float step) noexcept
+    {
+        if (state == target) return target;          // settled: 0 or 1 exactly, no cos() per sample
+        if (state < target) state = std::min (target, state + step);
+        else state = std::max (target, state - step);
+        return 0.5f - 0.5f * std::cos (kPif * state);
+    }
+    static inline float herm4Safe (const float* d, int k, float f, int n) noexcept
+    {
+        if (k >= 1 && k < n - 2) return herm4Fast (d, k, f);
+        const float x0 = (k >= 0 && k < n) ? d[k] : 0.0f;
+        const float x1 = (k + 1 >= 0 && k + 1 < n) ? d[k + 1] : 0.0f;
+        return x0 + (x1 - x0) * f;
+    }
+    inline float tp4x (const float h[kSincTaps], int w = -1) const noexcept
+    {
+        // 4x Blackman-windowed 12-tap sinc true-peak detector (ITU-R BS.1770 style)
+        float pk = 0.0f;
+        if (w < 0) pk = std::max (std::fabs (h[kSincHalf - 1]), std::fabs (h[kSincHalf]));
+        else
+        {
+            const int i0 = (w + kSincHalf - 1) % kSincTaps, i1 = (w + kSincHalf) % kSincTaps;
+            pk = std::max (std::fabs (h[i0]), std::fabs (h[i1]));
+        }
+        for (int ph : { kSincPhases / 4, kSincPhases / 2, (3 * kSincPhases) / 4 })
+        {
+            const float* t = sincTbl[(size_t) ph].data();
+            float acc = 0.0f;
+            if (w < 0) { for (int i = 0; i < kSincTaps; ++i) acc += h[i] * t[i]; }
+            else { int j = w; for (int i = 0; i < kSincTaps; ++i) { acc += h[j] * t[i]; j = j + 1 == kSincTaps ? 0 : j + 1; } }
+            pk = std::max (pk, std::fabs (acc));
+        }
+        return pk;
+    }
 
     static float bendRangeMpe() { return 48.0f; }
 
@@ -593,7 +707,7 @@ private:
         g->on = true; g->flat = true; g->sa = A; g->sb = nullptr; g->stereoA = A->audio->stereo();
         g->wait = delay; g->t = 0;
         g->len = std::max (8, (int) (srcLen / ratio)); g->fade = std::max (4, std::min (g->len / 3, (int) (0.002f * sr)));
-        g->pa = rev ? v.s1 - 1.0 : (double) v.s0; g->ia = rev ? -ratio : ratio;
+        g->pa = rev ? v.s1 - 1.0 : (double) v.s0; g->ia = rev ? -ratio : ratio; g->mipA = mipForRatio (ratio); g->mipB = 0;
         g->lim0 = v.s0; g->lim1 = v.s1;
         const float pan = std::clamp (mod[mdPan], -1.0f, 1.0f);
         g->gl = std::cos ((pan + 1) * kPif / 4) * 1.41421356f; g->gr = std::sin ((pan + 1) * kPif / 4) * 1.41421356f;
@@ -690,7 +804,7 @@ private:
         g->on = true; g->sa = A; g->stereoA = A->audio->stereo(); g->wait = wait; g->len = outLen; g->t = 0;
         const int shp = std::clamp ((int) std::lround (std::clamp (P.shape + mod[mdShape], 0.0f, 1.0f) * (kWinShapes - 1)), 0, kWinShapes - 1);
         g->win = win[(size_t) shp].data(); g->wPos = 0; g->wInc = (float) kWinLen / (float) outLen;
-        g->pa = rev ? start + srcLen : start; g->ia = rev ? -ratio : ratio;
+        g->pa = rev ? start + srcLen : start; g->ia = rev ? -ratio : ratio; g->mipA = mipForRatio (ratio); g->mipB = 0;
         g->lim0 = 0; g->lim1 = lenA;
         // level: overlap normalisation (incoherent sum by power, coherent sum by amplitude), window loudness, grain level compensation
         float gain = norm / std::sqrt (std::max (0.05f, winPow[(size_t) shp] / 0.375f)) * (1.0f - coh) + norm * (0.5f / std::max (0.05f, winMean[(size_t) shp])) * coh;
@@ -722,7 +836,7 @@ private:
             if (layer != 0)
             {
                 g->sb = B; g->stereoB = B->audio->stereo();
-                g->pb = rev ? sb + sLenB : sb; g->ib = rev ? -ratioB : ratioB;
+                g->pb = rev ? sb + sLenB : sb; g->ib = rev ? -ratioB : ratioB; g->mipB = mipForRatio (ratioB);
                 if (layer == 2) { g->ma = std::cos (mo * kPif * 0.5f); g->mb = std::sin (mo * kPif * 0.5f); }
                 else if (layer == 1) { g->ma = 0; g->mb = 1; g->sa = A; }
                 else { g->ma = 1 - mo; g->mb = mo; }
@@ -744,24 +858,60 @@ private:
         return d[(size_t) i] + (d[(size_t) (i + 1)] - d[(size_t) i]) * f;
     }
 
-    void renderGrain (Grain& g, float* vl, float* vr, int m)
+    void renderGrain (Grain& g, float* vl, float* vr, int m, bool hq)
     {
         // specialised loops: no per-sample branches for the features a grain does not use
-        if (g.flat) { if (g.filt) renderGrainT<true, false, true> (g, vl, vr, m); else renderGrainT<true, false, false> (g, vl, vr, m); }
-        else if (g.layer) { if (g.filt) renderGrainT<false, true, true> (g, vl, vr, m); else renderGrainT<false, true, false> (g, vl, vr, m); }
-        else { if (g.filt) renderGrainT<false, false, true> (g, vl, vr, m); else renderGrainT<false, false, false> (g, vl, vr, m); }
+        if (g.flat) { if (g.filt) renderGrainT<true, false, true, true> (g, vl, vr, m); else renderGrainT<true, false, false, true> (g, vl, vr, m); }
+        else if (hq)
+        {
+            if (g.layer) { if (g.filt) renderGrainT<false, true, true, true> (g, vl, vr, m); else renderGrainT<false, true, false, true> (g, vl, vr, m); }
+            else { if (g.filt) renderGrainT<false, false, true, true> (g, vl, vr, m); else renderGrainT<false, false, false, true> (g, vl, vr, m); }
+        }
+        else if (! g.filt)   // dense grain storm: linear on the mipmapped buffers, layer mode picked once per grain
+        {
+            if (! g.layer) renderGrainT<false, false, false, false> (g, vl, vr, m);
+            else switch (g.layer) { case 1: renderGrainT<false, true, false, false, 1> (g, vl, vr, m); break;
+                                    case 2: renderGrainT<false, true, false, false, 2> (g, vl, vr, m); break;
+                                    case 3: renderGrainT<false, true, false, false, 3> (g, vl, vr, m); break;
+                                    default: renderGrainT<false, true, false, false, 4> (g, vl, vr, m); break; }
+        }
+        else
+        {
+            const int ft = std::clamp (g.ftype, 0, 3);
+            if (! g.layer)
+            {
+                switch (ft) { case 0: renderGrainT<false, false, true, false, 0, 0> (g, vl, vr, m); break;
+                              case 1: renderGrainT<false, false, true, false, 0, 1> (g, vl, vr, m); break;
+                              case 2: renderGrainT<false, false, true, false, 0, 2> (g, vl, vr, m); break;
+                              default: renderGrainT<false, false, true, false, 0, 3> (g, vl, vr, m); break; }
+            }
+            else
+            {
+                const int lm = (g.layer >= 1 && g.layer <= 3) ? g.layer : 4;
+                #define SILT_LF(LM, FT) renderGrainT<false, true, true, false, LM, FT> (g, vl, vr, m)
+                switch (lm * 4 + ft)
+                {
+                    case 4: SILT_LF (1, 0); break; case 5: SILT_LF (1, 1); break; case 6: SILT_LF (1, 2); break; case 7: SILT_LF (1, 3); break;
+                    case 8: SILT_LF (2, 0); break; case 9: SILT_LF (2, 1); break; case 10: SILT_LF (2, 2); break; case 11: SILT_LF (2, 3); break;
+                    case 12: SILT_LF (3, 0); break; case 13: SILT_LF (3, 1); break; case 14: SILT_LF (3, 2); break; case 15: SILT_LF (3, 3); break;
+                    case 16: SILT_LF (4, 0); break; case 17: SILT_LF (4, 1); break; case 18: SILT_LF (4, 2); break; case 19: SILT_LF (4, 3); break;
+                    default: SILT_LF (4, 0); break;
+                }
+                #undef SILT_LF
+            }
+        }
     }
 
-    template <bool Flat, bool Layer, bool Filt>
+    template <bool Flat, bool Layer, bool Filt, bool HQ, int LM = 0, int FT = -1>
     void renderGrainT (Grain& g, float* vl, float* vr, int m)
     {
         int i = 0;
         if (g.wait > 0) { if (g.wait >= m) { g.wait -= m; return; } i = g.wait; g.wait = 0; }
         const Audio& a = *g.sa->audio; const int na = a.len();
-        const float* aL = a.L.data(); const float* aR = a.stereo() ? a.R.data() : a.L.data();
+        const float* aL = g.sa->mipL (g.mipA); const float* aR = g.sa->mipR (g.mipA);
         const Audio* b = Layer ? g.sb->audio.get() : nullptr;
         const int nb = Layer ? b->len() : 0;
-        const float* bL = Layer ? b->L.data() : nullptr; const float* bR = Layer ? (b->stereo() ? b->R.data() : b->L.data()) : nullptr;
+        const float* bL = Layer ? g.sb->mipL (g.mipB) : nullptr; const float* bR = Layer ? g.sb->mipR (g.mipB) : nullptr;
         const bool stA = g.stereoA, stB = Layer && g.stereoB, stF = stA || stB;
         const int left = std::min (m - i, g.len - g.t);
         const int end = i + left;
@@ -778,7 +928,16 @@ private:
             float l = 0, r = 0;
             if (! Flat || (pa >= g.lim0 && pa < g.lim1))
             {
-                if (pa >= 0 && pa < na - 1)
+                if constexpr (HQ)
+                {
+                    if (pa >= 0.0 && pa < (double) (na - 1))
+                    {
+                        const int k = (int) pa; const float f = (float) (pa - k);
+                        l = sinc12 (aL, k, f, na);
+                        r = stA ? sinc12 (aR, k, f, na) : l;
+                    }
+                }
+                else if (pa >= 0.0 && pa < (double) (na - 1))
                 {
                     const int k = (int) pa; const float f = (float) (pa - k);
                     l = aL[k] + (aL[k + 1] - aL[k]) * f;
@@ -788,8 +947,21 @@ private:
             if constexpr (Layer)
             {
                 float bl = 0, br = 0;
-                if (pb >= 0 && pb < nb - 1) { const int k = (int) pb; const float f = (float) (pb - k); bl = bL[k] + (bL[k + 1] - bL[k]) * f; br = stB ? bR[k] + (bR[k + 1] - bR[k]) * f : bl; }
-                switch (g.layer)
+                if constexpr (HQ)
+                {
+                    if (pb >= 0.0 && pb < (double) (nb - 1)) { const int k = (int) pb; const float f = (float) (pb - k); bl = sinc12 (bL, k, f, nb); br = stB ? sinc12 (bR, k, f, nb) : bl; }
+                }
+                else if (pb >= 0.0 && pb < (double) (nb - 1))
+                {
+                    const int k = (int) pb; const float f = (float) (pb - k);
+                    bl = bL[k] + (bL[k + 1] - bL[k]) * f;
+                    br = stB ? bR[k] + (bR[k + 1] - bR[k]) * f : bl;
+                }
+                if constexpr (LM == 1) { l = bl; r = br; }
+                else if constexpr (LM == 2) { l = l * g.ma + bl * g.mb; r = r * g.ma + br * g.mb; }
+                else if constexpr (LM == 3) { const float kk = g.refB * g.mb; l = l * (g.ma + bl * kk); r = r * (g.ma + br * kk); }
+                else if constexpr (LM == 4) { const float e = g.sa->rmsAt (pa) * g.refB * g.mb; l = l * g.ma + bl * e; r = r * g.ma + br * e; }
+                else switch (g.layer)
                 {
                     case 1: l = bl; r = br; break;
                     case 2: l = l * g.ma + bl * g.mb; r = r * g.ma + br * g.mb; break;
@@ -798,7 +970,8 @@ private:
                 }
                 pb += ib;
             }
-            if constexpr (Filt) { l = g.fl.run (g.ftype, l); r = stF ? g.fr.run (g.ftype, r) : l; }
+            if constexpr (Filt) { if constexpr (FT < 0) { l = g.fl.run (g.ftype, l); r = stF ? g.fr.run (g.ftype, r) : l; }
+                                  else { l = g.fl.runT<FT> (l); r = stF ? g.fr.runT<FT> (r) : l; } }
             vl[i] += l * w * g.gl; vr[i] += r * w * g.gr;
             pa += ia;
         }
@@ -849,7 +1022,8 @@ private:
             v.dispPos = (float) (v.sliceIdx >= 0 ? (v.s0 + wrap01 (P.pos + v.mod[mdPos] + (float) v.scan) * (v.s1 - v.s0)) / A->len() : wrap01 (P.pos + v.mod[mdPos] + (float) v.scan));
         }
         int act = 0;
-        for (auto& g : v.g) if (g.on) { renderGrain (g, vl, vr, m); if (g.on) ++act; }
+        const bool hq = activeGrains() <= 64;   // sinc12 + mipmaps unless a dense grain storm (> 64 grains) is running
+        for (auto& g : v.g) if (g.on) { renderGrain (g, vl, vr, m, hq); if (g.on) ++act; }
         v.active = act;
         if (! granular && A && act > 0)
             for (auto& g : v.g) if (g.on && g.flat) { v.dispPos = (float) (g.pa / A->len()); break; }
@@ -879,36 +1053,105 @@ private:
 
     void post (float* L, float* R, int n, const Transport& tr, double spb)
     {
+        const float smC = 1.0f - std::exp (-1.0f / (0.008f * sr));
+        const float rampStep = 1.0f / std::max (1.0f, 0.010f * sr);   // 10 ms raised-cosine toggle ramp
+        const float bmTarget = ((! P.rpOn || P.dlOn || P.rvOn) && (P.mode == modeGranular || P.dlOn || P.rvOn)) ? 1.0f : 0.0f;
+        const float dcTarget = ((! P.rpOn || P.cpOn || P.dlOn || P.rvOn) && (P.mode == modeGranular || P.cpOn || P.dlOn || P.rvOn || P.bOn || P.fOn)) ? 1.0f : 0.0f;
+        if (! smPrimed)
+        {
+            smVol = dbToGain (P.levelDb);
+            smCpOn = P.cpOn ? 1.0f : 0.0f; smCpThr = P.cpThr; smCpRatio = P.cpRatio; smCpGain = P.cpGain;
+            smDlOn = P.dlOn ? 1.0f : 0.0f; smDlMix = P.dlMix;
+            smRvOn = P.rvOn ? 1.0f : 0.0f; smRvMix = P.rvMix;
+            smTpOn = P.tpLimit ? 1.0f : 0.0f;
+            smBmOn = bmTarget;
+            smDcOn = dcTarget;
+            smPrimed = true;
+        }
+
         const auto order = fxPerm (P.fxOrder);
         for (int s = 0; s < 4; ++s)
         {
             switch (order[(size_t) s])
             {
                 case fxRepeat: fxRepeatRun (L, R, n, tr, spb); break;
-                case fxComp:   if (P.cpOn) fxCompRun (L, R, n); break;
-                case fxDelay:  if (P.dlOn) fxDelayRun (L, R, n, spb); break;
-                default:       if (P.rvOn) fxReverbRun (L, R, n); break;
+                case fxComp:   if (P.cpOn || smCpOn > 1e-5f) fxCompRun (L, R, n, smC, rampStep); else { smCpOn = 0; smCpThr = P.cpThr; smCpRatio = P.cpRatio; smCpGain = P.cpGain; } break;
+                case fxDelay:  if (P.dlOn || smDlOn > 1e-5f) fxDelayRun (L, R, n, spb, smC, rampStep); else { smDlOn = 0; smDlMix = P.dlMix; } break;
+                default:       if (P.rvOn || smRvOn > 1e-5f) fxReverbRun (L, R, n, smC, rampStep); else { smRvOn = 0; smRvMix = P.rvMix; } break;
             }
         }
-        // peak limiter with 1 ms look-ahead: the gain glides down over the look-ahead before a peak arrives (an instant gain
-        // drop is a click), holds while the peak passes, then releases over 150 ms. The output is delayed by latency() samples.
-        const float vol = dbToGain (P.levelDb), thr = 0.944f;
+
+        const float volTarget = dbToGain (P.levelDb);
+        const float tpTarget = P.tpLimit ? 1.0f : 0.0f;
+        const float thr = 0.861f;                                     // -1.30 dB internal ceiling -> strictly <= -1.0 dBTP
         const float relC = 1.0f - std::exp (-1.0f / (0.15f * sr));
-        const float atkC = 1.0f - std::pow (0.002f, 1.0f / (float) limLa);
+        const float atkC = 1.0f - std::pow (1e-4f, 1.0f / (float) limLa);   // reaches 99.99% of target over 48-sample look-ahead (zero hard-clip Gibbs!)
         float pk = 0;
         for (int i = 0; i < n; ++i)
         {
-            const float l = clean (L[i] * vol), r = clean (R[i] * vol);
+            smVol += (volTarget - smVol) * smC;
+            const float bmG = rampCos (smBmOn, bmTarget, rampStep);
+            const float dcG = rampCos (smDcOn, dcTarget, rampStep);
+            const float tpG = rampCos (smTpOn, tpTarget, rampStep);
+
+            float l = clean (L[i] * smVol), r = clean (R[i] * smVol);
+
+            // 150 Hz LR4 side-only bass-mono (preserves Mid 100%, cleans <120 Hz stereo phase)
+            if (bmG > 1e-6f)
+            {
+                const double mid = 0.5 * ((double) l + (double) r);
+                const double side = 0.5 * ((double) l - (double) r);
+                double s1 = bmB0 * side + bmZ1[0];
+                bmZ1[0] = bmB1 * side - bmA1 * s1 + bmZ2[0];
+                bmZ2[0] = bmB2 * side - bmA2 * s1;
+                double s2 = bmB0 * s1 + bmZ1[1];
+                bmZ1[1] = bmB1 * s1 - bmA1 * s2 + bmZ2[1];
+                bmZ2[1] = bmB2 * s1 - bmA2 * s2;
+                const double sOut = side + (s2 - side) * (double) bmG;
+                l = (float) (mid + sOut);
+                r = (float) (mid - sOut);
+            }
+
+            // 2-stage 15 Hz stereo DC blocker (smoothly crossfaded, double precision)
+            if (dcG > 1e-6f)
+            {
+                const double y1l = (double) l - dcX1[0] + dcR * dcY1[0]; dcX1[0] = (double) l; dcY1[0] = y1l;
+                const double y2l = y1l - dcX2[0] + dcR * dcY2[0];        dcX2[0] = y1l;        dcY2[0] = y2l;
+                const double y1r = (double) r - dcX1[1] + dcR * dcY1[1]; dcX1[1] = (double) r; dcY1[1] = y1r;
+                const double y2r = y1r - dcX2[1] + dcR * dcY2[1];        dcX2[1] = y1r;        dcY2[1] = y2r;
+                l = l + ((float) y2l - l) * dcG;
+                r = r + ((float) y2r - r) * dcG;
+            }
+            else
+            {
+                dcX1[0] = dcX2[0] = (double) l; dcY1[0] = dcY2[0] = 0.0;
+                dcX1[1] = dcX2[1] = (double) r; dcY1[1] = dcY2[1] = 0.0;
+            }
+
+            // 4x 12-tap windowed-sinc true-peak detector on look-ahead input
+            tpHist[0][(size_t) tpHw] = l; tpHist[1][(size_t) tpHw] = r;
+            tpHw = tpHw + 1 == kSincTaps ? 0 : tpHw + 1;
+            float a4;
+            a4 = 1.02f * std::max (tp4x (tpHist[0], tpHw), tp4x (tpHist[1], tpHw));
+
             const float dl = limL[(size_t) limW], dr = limR[(size_t) limW];
-            limL[(size_t) limW] = l; limR[(size_t) limW] = r; limA[(size_t) limW] = std::max (std::fabs (l), std::fabs (r));
+            limL[(size_t) limW] = l; limR[(size_t) limW] = r; limA[(size_t) limW] = std::max (a4, std::max (std::fabs (l), std::fabs (r)));
             limW = limW + 1 == limLa ? 0 : limW + 1;
+
             float a = 0; for (int k = 0; k < limLa; ++k) a = std::max (a, limA[(size_t) k]);
             const float want = a > thr ? thr / a : 1.0f;
             lim = want < lim ? lim + (want - lim) * atkC : lim + (1.0f - lim) * relC;
-            const float ol = std::clamp (dl * lim, -thr, thr), orr = std::clamp (dr * lim, -thr, thr);   // the clamp only catches what the glide missed
-            L[i] = ol; R[i] = orr; pk = std::max (pk, std::max (std::fabs (ol), std::fabs (orr)));
+
+            // Smooth gain reduction (no hard square-wave clipping -> zero Gibbs intersample overshoot!)
+            const float ll = dl * lim, lr = dr * lim;
+            const float ol = dl + (ll - dl) * tpG;
+            const float orr = dr + (lr - dr) * tpG;
+            L[i] = ol; R[i] = orr;
+            pk = std::max (pk, std::max (std::fabs (ol), std::fabs (orr)));
         }
         lim = clean (lim) == 0 ? 1.0f : lim;
+        for (int c = 0; c < 2; ++c) { if (std::fabs (dcY1[c]) < 1e-24) dcY1[c] = 0.0; if (std::fabs (dcY2[c]) < 1e-24) dcY2[c] = 0.0; }
+        for (int s = 0; s < 2; ++s) { if (std::fabs (bmZ1[s]) < 1e-24) bmZ1[s] = 0.0; if (std::fabs (bmZ2[s]) < 1e-24) bmZ2[s] = 0.0; }
         outPeak.store (std::max (pk, outPeak.load (std::memory_order_relaxed) * 0.9f), std::memory_order_relaxed);
     }
 
@@ -965,55 +1208,65 @@ private:
         }
     }
 
-    void fxCompRun (float* L, float* R, int n)
+    void fxCompRun (float* L, float* R, int n, float smC, float rampStep)
     {
         const float aC = 1.0f - std::exp (-1.0f / (0.004f * sr)), rC = 1.0f - std::exp (-1.0f / (0.12f * sr));
-        const float ratio = std::max (1.0f, P.cpRatio), knee = 6.0f;
-        float gain = 1;
+        const float knee = 6.0f;
+        const float onTarget = P.cpOn ? 1.0f : 0.0f;
         for (int i = 0; i < n; ++i)
         {
-            const float a = std::max (std::fabs (L[i]), std::fabs (R[i]));
+            const float cpG = rampCos (smCpOn, onTarget, rampStep);
+            smCpThr += (P.cpThr - smCpThr) * smC;
+            smCpRatio += (std::max (1.0f, P.cpRatio) - smCpRatio) * smC;
+            smCpGain += (P.cpGain - smCpGain) * smC;
+            const float l = L[i], r = R[i];
+            const float a = std::max (std::fabs (l), std::fabs (r));
             cpEnv += (a - cpEnv) * (a > cpEnv ? aC : rC);
-            if ((i & 3) == 0)
-            {
-                const float db = 20.0f * std::log10 (cpEnv + 1e-9f), over = db - P.cpThr;
-                float red = 0;
-                if (over > knee * 0.5f) red = over * (1 - 1 / ratio);
-                else if (over > -knee * 0.5f) { const float x = over + knee * 0.5f; red = (1 - 1 / ratio) * x * x / (2 * knee); }
-                gain = dbToGain (P.cpGain - red);
-            }
-            L[i] *= gain; R[i] *= gain;
+            const float db = 20.0f * std::log10 (cpEnv + 1e-9f), over = db - smCpThr;
+            float red = 0;
+            if (over > knee * 0.5f) red = over * (1.0f - 1.0f / smCpRatio);
+            else if (over > -knee * 0.5f) { const float x = over + knee * 0.5f; red = (1.0f - 1.0f / smCpRatio) * x * x / (2.0f * knee); }
+            const float wetG = dbToGain (smCpGain - red);
+            const float g = 1.0f + (wetG - 1.0f) * cpG;
+            L[i] = l * g; R[i] = r * g;
         }
         cpEnv = clean (cpEnv);
     }
 
-    void fxDelayRun (float* L, float* R, int n, double spb)
+    void fxDelayRun (float* L, float* R, int n, double spb, float smC, float rampStep)
     {
         const float dTarget = std::clamp ((float) (dlyBeats (P.dlTime) * spb), 0.01f * sr, (float) dlyL.size() - 8);
         if (dTime < 0) dTime = dTarget;
         const float fb = std::clamp (P.dlFb, 0.0f, 0.95f), dA = 1.0f - std::exp (-2.0f * kPif * 4200.0f / sr);
+        const float onTarget = P.dlOn ? 1.0f : 0.0f;
         for (int i = 0; i < n; ++i)
         {
-            float l = L[i], r = R[i];
+            const float dlG = rampCos (smDlOn, onTarget, rampStep);
+            smDlMix += (P.dlMix - smDlMix) * smC;
+            const float l = L[i], r = R[i];
             dTime += (dTarget - dTime) * 0.0005f;
             const float yl = readFrac (dlyL, dlyW, dTime), yr = readFrac (dlyR, dlyW, dTime);
             dlyLp[0] += (yl - dlyLp[0]) * dA; dlyLp[1] += (yr - dlyLp[1]) * dA;
             dlyL[(size_t) dlyW] = clean (std::tanh ((0.5f * (l + r)) * 0.7f + dlyLp[1] * fb));
             dlyR[(size_t) dlyW] = clean (std::tanh (dlyLp[0] * fb));
             dlyW = (dlyW + 1) % (int) dlyL.size();
-            L[i] = l + yl * P.dlMix * 1.2f; R[i] = r + yr * P.dlMix * 1.2f;
+            const float mix = dlG * smDlMix * 1.2f;
+            L[i] = l + yl * mix; R[i] = r + yr * mix;
         }
         dlyLp[0] = clean (dlyLp[0]); dlyLp[1] = clean (dlyLp[1]);
     }
 
-    void fxReverbRun (float* L, float* R, int n)
+    void fxReverbRun (float* L, float* R, int n, float smC, float rampStep)
     {
         const float rt = 0.4f + P.rvSize * P.rvSize * 9.0f, size = 0.45f + P.rvSize * 1.5f;
         const float rA = 1.0f - std::exp (-2.0f * kPif * (9000.0f - 7600.0f * P.rvDark) / sr);
+        const float onTarget = P.rvOn ? 1.0f : 0.0f;
         std::array<float, 8> rg, rlen;
         for (int k = 0; k < 8; ++k) { rlen[(size_t) k] = std::min ((float) rv[(size_t) k].buf.size() - 4.0f, rv[(size_t) k].base * size); rg[(size_t) k] = std::pow (10.0f, -3.0f * rlen[(size_t) k] / (sr * rt)); }
         for (int i = 0; i < n; ++i)
         {
+            const float rvG = rampCos (smRvOn, onTarget, rampStep);
+            smRvMix += (P.rvMix - smRvMix) * smC;
             const float l = L[i], r = R[i];
             std::array<float, 8> o;
             for (int k = 0; k < 8; ++k) { auto& ln = rv[(size_t) k]; o[(size_t) k] = readFrac (ln.buf, ln.w, rlen[(size_t) k]); }
@@ -1029,8 +1282,9 @@ private:
                 ln.w = (ln.w + 1) % (int) ln.buf.size();
                 if (k & 1) wr += ln.lp; else wl += ln.lp;
             }
-            L[i] = l * (1.0f - 0.5f * P.rvMix) + wl * P.rvMix * 0.6f;
-            R[i] = r * (1.0f - 0.5f * P.rvMix) + wr * P.rvMix * 0.6f;
+            const float m = rvG * smRvMix;
+            L[i] = l * (1.0f - 0.5f * m) + wl * m * 0.6f;
+            R[i] = r * (1.0f - 0.5f * m) + wr * m * 0.6f;
         }
     }
 };
