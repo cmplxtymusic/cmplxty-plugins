@@ -8,6 +8,8 @@ class FalloutProcessor final : public juce::AudioProcessor
     void prepareToPlay(double, int) override;
     void releaseResources() override {}
     void processBlock(juce::AudioBuffer<float> &, juce::MidiBuffer &) override;
+    void processBlockBypassed(juce::AudioBuffer<float> &, juce::MidiBuffer &) override;
+    juce::AudioProcessorParameter *getBypassParameter() const override { return bypassParam; }
     bool isBusesLayoutSupported(const BusesLayout &) const override;
     juce::AudioProcessorEditor *createEditor() override;
     bool hasEditor() const override { return true; }
@@ -41,6 +43,10 @@ class FalloutProcessor final : public juce::AudioProcessor
     juce::File exportMidi(juce::String &err) const;
     juce::File exportWav(juce::String &err);
     void renderPattern(juce::AudioBuffer<float> &out, double sr, double tempoBpm, int loops = 1);
+    void processPostChainForTest(float &l, float &r, bool tpOn, bool bypassOn)
+    {
+        engine.processOutputStage(l, r, tpOn, bypassOn);
+    }
     float voiceMidi() const { return engine.currentMidi; }
     bool voiceGate() const { return engine.gate; }
     juce::AudioProcessorValueTreeState state;
@@ -49,6 +55,7 @@ class FalloutProcessor final : public juce::AudioProcessor
     std::atomic<double> bpm{120};
 
   private:
+    void processBlockInternal(juce::AudioBuffer<float> &, juce::MidiBuffer &, bool forceBypass);
     static juce::AudioProcessorValueTreeState::ParameterLayout parameters();
     void writePattern(juce::ValueTree) const;
     void readPattern(const juce::ValueTree &);
@@ -56,6 +63,7 @@ class FalloutProcessor final : public juce::AudioProcessor
     fallout::Pattern seq;
     mutable juce::SpinLock lock;
     std::array<std::atomic<float> *, fallout::Count> values{};
+    juce::AudioParameterBool *bypassParam = nullptr;
     double internalPpq = 0, sampleRate = 48000;
     std::atomic<double> testBpm{120};
     std::atomic<bool> testClock{false};

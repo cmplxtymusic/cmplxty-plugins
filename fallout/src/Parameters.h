@@ -33,6 +33,8 @@ enum Parameter
     DelayTone,
     Output,
     Human,
+    TpLimit,
+    Bypass,
     Count
 };
 struct Definition
@@ -66,6 +68,8 @@ inline constexpr std::array<Definition, Count> definitions{{
     {"delaytone", "DLY TONE", 200, 16000, 5500, "Hz", false, 0},
     {"output", "OUTPUT", -24, 6, -3, "dB", false, 0},
     {"human", "RUBATO", 0, 1, 0, "", false, 0},
+    {"tplimit", "TP LIMIT", 0, 1, 1, "", true, 2},
+    {"bypass", "BYPASS", 0, 1, 0, "", true, 2},
 }};
 struct Step
 {

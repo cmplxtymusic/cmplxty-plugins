@@ -48,6 +48,12 @@ juce::AudioProcessorValueTreeState::ParameterLayout FalloutProcessor::parameters
             else if (id == "midimode")
                 for (auto *nm : fallout::midiNames)
                     names.add(nm);
+            else if (id == "tplimit" || id == "bypass")
+            {
+                p.add(std::make_unique<juce::AudioParameterBool>(
+                    juce::ParameterID(d.id, 1), d.name, d.initial >= 0.5f));
+                continue;
+            }
             p.add(std::make_unique<juce::AudioParameterChoice>(
                 juce::ParameterID(d.id, 1), d.name, names, int(d.initial)));
             continue;
@@ -72,6 +78,9 @@ FalloutProcessor::FalloutProcessor()
 {
     for (int i = 0; i < fallout::Count; ++i)
         values[i] = state.getRawParameterValue(fallout::definitions[i].id);
+    bypassParam = dynamic_cast<juce::AudioParameterBool *>(state.getParameter("bypass"));
+    engine.prepare(sampleRate);
+    setLatencySamples(engine.latencySamples());
     seq = makePat(16, {48, 48, 51, 48, 55, 48, 51, 43, 48, 48, 51, 55, 48, 43, 46, 51}, "a..s.a.s.a.b..as");
 }
 bool FalloutProcessor::isBusesLayoutSupported(const BusesLayout &b) const
@@ -83,9 +92,18 @@ void FalloutProcessor::prepareToPlay(double sr, int)
 {
     sampleRate = sr > 1000 ? sr : 48000;
     engine.prepare(sampleRate);
+    setLatencySamples(engine.latencySamples());
     internalPpq = 0;
 }
 void FalloutProcessor::processBlock(juce::AudioBuffer<float> &buffer, juce::MidiBuffer &midi)
+{
+    processBlockInternal(buffer, midi, false);
+}
+void FalloutProcessor::processBlockBypassed(juce::AudioBuffer<float> &buffer, juce::MidiBuffer &midi)
+{
+    processBlockInternal(buffer, midi, true);
+}
+void FalloutProcessor::processBlockInternal(juce::AudioBuffer<float> &buffer, juce::MidiBuffer &midi, bool forceBypass)
 {
     juce::ScopedNoDenormals guard;
     fallout::Settings s;
@@ -96,6 +114,8 @@ void FalloutProcessor::processBlock(juce::AudioBuffer<float> &buffer, juce::Midi
                          ? juce::jlimit(fallout::definitions[i].low, fallout::definitions[i].high, v)
                          : fallout::definitions[i].initial;
     }
+    if (forceBypass)
+        s.value[fallout::Bypass] = 1.f;
     engine.set(s);
     {
         const juce::SpinLock::ScopedLockType sl(lock);

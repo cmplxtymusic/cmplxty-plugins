@@ -3,7 +3,7 @@
 namespace
 {
 const juce::Colour bg(0xff101010), panel(0xff191919), line(0xff4a4a4a), dim(0xff777777),
-    accent(0xffe8e8e8), ashCol(0xffb8b8b8), slideCol(0xff9ad0c0), accentMark(0xfff2d08b);
+    accent(0xffd4d4d4), ashCol(0xffb8b8b8), slideCol(0xff9a9a9a), accentMark(0xffffffff);
 }
 FalloutLook::FalloutLook()
 {
@@ -158,7 +158,7 @@ void GridView::paint(juce::Graphics &g)
         }
         if (st.accent)
         {
-            g.setColour(juce::Colour(0xff201810));
+            g.setColour(juce::Colour(0xff141414));
             g.fillRect(rc.removeFromTop(3).reduced(2, 0));
         }
     }
@@ -254,7 +254,7 @@ void DragChip::paint(juce::Graphics &g)
 {
     g.setColour(juce::Colour(0xff222222));
     g.fillRoundedRectangle(getLocalBounds().toFloat(), 4);
-    g.setColour(midi ? juce::Colour(0xff9ad0c0) : juce::Colour(0xfff2d08b));
+    g.setColour(midi ? juce::Colour(0xff8a8a8a) : juce::Colour(0xffb8b8b8));
     g.drawRoundedRectangle(getLocalBounds().toFloat().reduced(.5f), 4, 1);
     g.setColour(juce::Colours::white);
     g.setFont(12.f);
@@ -291,6 +291,8 @@ FalloutEditor::FalloutEditor(FalloutProcessor &p)
     };
     for (int i = 0; i < fallout::Count; ++i)
     {
+        if (i == fallout::TpLimit || i == fallout::Bypass)
+            continue;
         const auto &d = fallout::definitions[i];
         labels[i].setText(d.name, juce::dontSendNotification);
         labels[i].setJustificationType(juce::Justification::centred);
@@ -349,6 +351,16 @@ FalloutEditor::FalloutEditor(FalloutProcessor &p)
         repaint();
     };
     addAndMakeVisible(presets);
+    tpLimitBtn.setClickingTogglesState(true);
+    tpLimitBtn.setWantsKeyboardFocus(false);
+    tpLimitBtn.setMouseClickGrabsKeyboardFocus(false);
+    tpLimitBtn.setColour(juce::TextButton::buttonColourId, juce::Colour(0xff1b1b1b));
+    tpLimitBtn.setColour(juce::TextButton::buttonOnColourId, juce::Colour(0xffe8e8e8));
+    tpLimitBtn.setColour(juce::TextButton::textColourOffId, juce::Colour(0xffb8b8b8));
+    tpLimitBtn.setColour(juce::TextButton::textColourOnId, juce::Colour(0xff101010));
+    tpLimitBtn.setTooltip("True-peak output limiter (-1.0 dBTP, 1 ms look-ahead)");
+    addAndMakeVisible(tpLimitBtn);
+    tpLimitAtt = std::make_unique<BA>(proc.state, "tplimit", tpLimitBtn);
     save.onClick = [this] { file(true); };
     load.onClick = [this] { file(false); };
     randBtn.onClick = [this]
@@ -483,19 +495,31 @@ void FalloutEditor::paint(juce::Graphics &g)
     g.drawHorizontalLine(68, 20, 1080);
     g.setColour(juce::Colours::white);
     g.setFont(juce::Font(juce::FontOptions(look.bold).withHeight(34)));
-    g.drawText("FALLOUT", 24, 10, 210, 48, juce::Justification::centredLeft);
+    g.drawText("FALLOUT", 24, 10, 168, 48, juce::Justification::centredLeft);
     g.setFont(juce::Font(juce::FontOptions(look.face).withHeight(13)));
-    g.drawText("CMPLXTY  /  ACID GRID", 210, 24, 260, 22, juce::Justification::centredLeft);
+    g.drawText("CMPLXTY  /  ACID GRID", 194, 24, 164, 22, juce::Justification::centredLeft);
+    {
+        auto badge = juce::Rectangle<float>(362.f, 22.f, 48.f, 24.f);
+        g.setColour(juce::Colour(0xff1c1c1c));
+        g.fillRoundedRectangle(badge, 4.f);
+        g.setColour(juce::Colour(0xff5a5a5a));
+        g.drawRoundedRectangle(badge.reduced(0.5f), 4.f, 1.f);
+        g.setColour(juce::Colour(0xffd8d8d8));
+        g.setFont(juce::Font(juce::FontOptions(look.bold).withHeight(12.f)));
+        g.drawText(JucePlugin_VersionString, badge.toNearestInt(), juce::Justification::centred);
+    }
     g.setColour(dim);
-    g.drawText("v1.0.0  /  click a cell to place  /  drag up accent, left-right slide  /  Shift fine in Micro & Rubato",
-               250, 794, 520, 18, juce::Justification::centredLeft);
+    g.setFont(juce::Font(juce::FontOptions(look.face).withHeight(13)));
+    g.drawText("click a cell to place  /  drag up accent, left-right slide  /  Shift fine in Micro & Rubato",
+               250, 794, 500, 18, juce::Justification::centredLeft);
 }
 void FalloutEditor::resized()
 {
+    tpLimitBtn.setBounds(418, 20, 134, 28);
     presets.setBounds(560, 20, 300, 28);
-    save.setBounds(870, 20, 56, 28);
-    load.setBounds(932, 20, 56, 28);
-    ashBtn.setBounds(1000, 20, 76, 28);
+    save.setBounds(868, 20, 56, 28);
+    load.setBounds(930, 20, 56, 28);
+    ashBtn.setBounds(996, 20, 80, 28);
     // Main voice knobs / combos across the top strip
     const int mainIds[] = {fallout::Osc,    fallout::Cutoff, fallout::Resonance, fallout::EnvMod,
                            fallout::Decay,  fallout::Accent, fallout::Tune,      fallout::Drive,

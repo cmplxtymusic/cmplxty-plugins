@@ -53,6 +53,7 @@ class FalloutEditor final : public juce::AudioProcessorEditor, private juce::Tim
   private:
     using SA = juce::AudioProcessorValueTreeState::SliderAttachment;
     using CA = juce::AudioProcessorValueTreeState::ComboBoxAttachment;
+    using BA = juce::AudioProcessorValueTreeState::ButtonAttachment;
     void timerCallback() override;
     void file(bool save);
     void syncButtons();
@@ -69,6 +70,8 @@ class FalloutEditor final : public juce::AudioProcessorEditor, private juce::Tim
     juce::TextButton leftBtn{"<<"}, rightBtn{">>"}, copyBtn{"COPY"}, pasteBtn{"PASTE"};
     juce::TextButton octDown{"OCT -"}, octUp{"OCT +"};
     juce::TextButton editBtn{"EDIT"}, microBtn{"MICRO"}, rubatoBtn{"RUBATO"}, ashBtn{"ASH"};
+    juce::TextButton tpLimitBtn{"TP LIMIT -1 dBTP"};
+    std::unique_ptr<BA> tpLimitAtt;
     juce::Label status, octLabel;
     GridView grid;
     DragChip midiChip, wavChip;
