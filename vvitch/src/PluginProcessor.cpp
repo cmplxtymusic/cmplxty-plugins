@@ -90,13 +90,16 @@ const vv::PDef kParams[] = {
     { "macro6",   "Macro 6",          'f', 0.0f, 1.0f, 0.001f, 1.0f, 0.0f, "%" },
     { "macro7",   "Macro 7",          'f', 0.0f, 1.0f, 0.001f, 1.0f, 0.0f, "%" },
     { "macro8",   "Macro 8",          'f', 0.0f, 1.0f, 0.001f, 1.0f, 0.0f, "%" },
+    // 1.4.0: output true-peak limiter. Appended so existing parameter indices / host automation stay put.
+    { "tplimit",  "TP Limit -1 dBTP",  'b', 0, 1, 1, 1, 1.0f, "" },
 };
 enum I { w1, oct1, lvl1, w2, semi2, fine2, lvl2, pw, pwm, pwmRate, uni, detune, width, noise, noiseTone, vox, vowel, voxMove,
          fType, cutoff, reso, drive, fEnv, fKey, fA, fD, fS, ampA, ampD, ampS, ampR, drop, dropTime, drag, dragAmt, wow, flutter, age,
          bits, crushHz, chipMix, lfoShape, lfoRate, lfoCut, lfoPitch, arp, arpMode, arpDiv, arpOct, arpGate, voices, glide,
          dlyTime, dlyFb, dlyMix, revSize, revDark, revMix, volume,
          fx1Type, fx1A, fx1B, fx1Mix, fx2Type, fx2A, fx2B, fx2Mix, fx3Type, fx3A, fx3B, fx3Mix, fx4Type, fx4A, fx4B, fx4Mix,
-         macro1, macro2, macro3, macro4, macro5, macro6, macro7, macro8, kNumParams };
+         macro1, macro2, macro3, macro4, macro5, macro6, macro7, macro8,
+         tplimit, kNumParams };
 static_assert (sizeof (kParams) / sizeof (kParams[0]) == kNumParams, "parameter table and index enum disagree");
 // Macros: each one pushes its targets by a normalised (0..1 of the knob's travel) amount, ON TOP of whatever the
 // preset stores. Nothing stored is changed, so every factory and user preset (old or new) responds to all eight macros.
@@ -353,6 +356,7 @@ vv::dsp::Params VvitchProcessor::currentParams() const
     p.dlyTime = mval (dlyTime) / 1000.0f; p.dlyFb = mval (dlyFb); p.dlyMix = mval (dlyMix);
     p.revSize = mval (revSize); p.revDark = mval (revDark); p.revMix = mval (revMix); p.volumeDb = mval (volume);
     p.bpm = (float) hostBpm.load (std::memory_order_relaxed);
+    p.tpLimit = val (tplimit) > 0.5f;
     for (int k = 0; k < vv::fx::kSlots; ++k)
     {
         auto& f = p.fx[(size_t) k]; const int b0 = fx1Type + 4 * k;
@@ -366,7 +370,7 @@ void VvitchProcessor::prepareToPlay (double sr, int block)
     engine.prepare (sr > 0 ? sr : 48000.0);
     engine.setParams (currentParams());
     scratchR.assign ((size_t) juce::jmax (block, 4096), 0.0f);
-    setLatencySamples (0);
+    setLatencySamples (engine.latencySamples());   // 1.4.0: constant 1 ms look-ahead of the output stage (TP on or off)
 }
 
 void VvitchProcessor::handleMidi (const juce::MidiMessage& m)
@@ -385,7 +389,18 @@ void VvitchProcessor::handleMidi (const juce::MidiMessage& m)
 
 void VvitchProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi)
 {
+    processBlockInternal (buffer, midi, false);
+}
+
+void VvitchProcessor::processBlockBypassed (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi)
+{
+    processBlockInternal (buffer, midi, true);
+}
+
+void VvitchProcessor::processBlockInternal (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi, bool bypassed)
+{
     juce::ScopedNoDenormals noDenormals;
+    engine.setBypassed (bypassed);
     const int n = buffer.getNumSamples(), nch = buffer.getNumChannels();
     if (auto* ph = getPlayHead())
         if (auto pos = ph->getPosition())

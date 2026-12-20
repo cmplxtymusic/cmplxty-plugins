@@ -374,6 +374,13 @@ void Panel::Look::drawToggleButton (juce::Graphics& g, juce::ToggleButton& b, bo
 void Panel::Look::drawButtonBackground (juce::Graphics& g, juce::Button& b, const juce::Colour& c, bool highlighted, bool down)
 {
     auto r = b.getLocalBounds().toFloat().reduced (0.5f);
+    if (b.getButtonText() == "TP LIMIT -1 dBTP")   // 1.4.0: lit when the true-peak limiter is on
+    {
+        const bool on = b.getToggleState();
+        g.setColour (on ? kPri.withAlpha (highlighted ? 0.28f : 0.18f) : kTrack); g.fillRoundedRectangle (r, 3.0f);
+        g.setColour (on ? kPri.withAlpha (0.9f) : kDim.withAlpha (highlighted ? 0.9f : 0.55f)); g.drawRoundedRectangle (r, 3.0f, 1.0f);
+        return;
+    }
     g.setColour (c.brighter (down ? 0.4f : highlighted ? 0.2f : 0.0f)); g.fillRoundedRectangle (r, 3.0f);
     g.setColour (kPri.withAlpha (0.55f)); g.drawRoundedRectangle (r, 3.0f, 1.0f);
 }
@@ -493,6 +500,13 @@ Panel::Panel (VvitchProcessor& p, juce::AudioProcessorEditor& o) : proc (p), own
     {
         b->setLookAndFeel (&look); addAndMakeVisible (*b);
         b->setWantsKeyboardFocus (false); b->setMouseClickGrabsKeyboardFocus (false);
+    }
+    {   // 1.4.0
+        tpBtn.setLookAndFeel (&look); addAndMakeVisible (tpBtn);
+        tpBtn.setWantsKeyboardFocus (false); tpBtn.setMouseClickGrabsKeyboardFocus (false);
+        tpBtn.setClickingTogglesState (true);
+        tpBtn.setTooltip ("True-peak output limiter: keeps the output at or under -1 dBTP");
+        tpAtt = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment> (proc.apvts, "tplimit", tpBtn);
     }
     undoBtn.onClick = [this] { proc.undoManager.undo(); };
     redoBtn.onClick = [this] { proc.undoManager.redo(); };
@@ -1265,6 +1279,7 @@ void Panel::resized()
         }
         if (ss.powerId != nullptr) s->power.setBounds (ss.area.getRight() - 50, ss.area.getY() + 4, 42, 16);
     }
+    tpBtn.setBounds (W - 128 - 8 - 118, 12, 118, 24);   // 1.4.0: between the preset bar and UNDO
     undoBtn.setBounds (W - 128, 12, 56, 24); redoBtn.setBounds (W - 68, 12, 56, 24);
     const int px = W / 2 + 2;   // preset bar right of centre (452 at the 900 px base width)
     presetPrev.setBounds (px, 12, 26, 24); presetBtn.setBounds (px + 30, 12, 236, 24); presetNext.setBounds (px + 270, 12, 26, 24);

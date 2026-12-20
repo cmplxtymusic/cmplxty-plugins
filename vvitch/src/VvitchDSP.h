@@ -13,13 +13,15 @@
 #include <cstdint>
 #include <vector>
 #include "Oversampler.h"
+#include "OutputStage.h"
+#include "OsSat.h"
 
 namespace vv::dsp
 {
 inline float clean (float x) { return (std::isfinite (x) && std::fabs (x) < 1.0e6f) ? (std::fabs (x) < 1.0e-20f ? 0.0f : x) : 0.0f; }
 inline float dbToGain (float db) { return std::pow (10.0f, db / 20.0f); }
 
-constexpr int kMaxVoices = 12, kMaxUni = 7, kCtl = 16, kScope = 512;
+constexpr int kMaxVoices = 12, kMaxUni = 7, kCtl = 16, kScope = 512, OS = 4;   // OS: 1.4.0 voice oversampling factor (was 16x before the CPU fix)
 constexpr double kPi = 3.14159265358979323846;
 constexpr float kPif = 3.14159265f;
 
@@ -36,12 +38,24 @@ inline float blep (double t, double dt)
     if (t > 1.0 - dt) { t = (t - 1.0) / dt; return (float) (t * t + t + t + 1.0); }
     return 0.0f;
 }
+// 1.4.0: 2-sample polyBLAMP residual for the triangle's slope corners (height 1, slope change +-4*dt per sample... )
+inline double blamp (double t, double dt)
+{
+    if (t < dt) { const double x = t / dt - 1.0; return -1.0 / 3.0 * x * x * x; }
+    if (t > 1.0 - dt) { const double x = (t - 1.0) / dt + 1.0; return 1.0 / 3.0 * x * x * x; }
+    return 0.0;
+}
 inline float oscSample (int wave, double t, double dt, float pw)
 {
     switch (wave)
     {
         case wSaw: return (float) (2.0 * t - 1.0) - blep (t, dt);
-        case wTri: return 1.0f - 4.0f * std::fabs ((float) t - 0.5f);
+        case wTri:
+        {
+            // corners: t = 0 (slope -4 -> +4, +8 dt) and t = 0.5 (slope +4 -> -4, -8 dt)
+            double t5 = t + 0.5; t5 -= std::floor (t5);
+            return (float) (1.0 - 4.0 * std::fabs (t - 0.5) + 8.0 * dt * blamp (t, dt) - 8.0 * dt * blamp (t5, dt));
+        }
         case wSquare: pw = 0.5f; [[fallthrough]];
         default:
         {
@@ -139,6 +153,7 @@ struct Params
     int voices = 8; float glide = 0, bpm = 120;
     float dlyTime = 0.375f, dlyFb = 0.35f, dlyMix = 0, revSize = 0.6f, revMix = 0.2f, revDark = 0.6f;
     float volumeDb = -6, bendRange = 2;
+    bool tpLimit = true;   // 1.4.0: TP LIMIT -1 dBTP output limiter (on by default)
     std::array<fx::SlotParams, fx::kSlots> fx {};   // 1.1.0 FX RACK (inserts before delay / reverb)
 };
 
@@ -157,6 +172,8 @@ public:
     {
         sr = (float) sampleRate;
         rack.prepare (sr);
+        outStage.prepare (sr);
+        for (auto& v : voice) { v.dn8.setFactor (8); v.dn8b.setFactor (8); v.dn4.setFactor (2); v.dn4b.setFactor (2); v.dn2.setFactor (2); v.dn2b.setFactor (2); }
         tapeL.assign (4096, 0.0f); tapeR.assign (4096, 0.0f);
         dlyL.assign ((size_t) (sr * 2.6f) + 4, 0.0f); dlyR.assign (dlyL.size(), 0.0f);
         static const int base[8] = { 1557, 1617, 1491, 1422, 1277, 1356, 1188, 1116 };
@@ -172,11 +189,26 @@ public:
         std::fill (dlyL.begin(), dlyL.end(), 0.0f); std::fill (dlyR.begin(), dlyR.end(), 0.0f); dlyW = 0; dlyLp[0] = dlyLp[1] = 0;
         for (auto& l : rv) { std::fill (l.buf.begin(), l.buf.end(), 0.0f); l.w = 0; l.lp = 0; }
         crushPh = 1; crushL = crushR = 0; ageL = ageR = 0; ageEnv = 0; wowPh = flPh = 0; wowRnd = wowRndT = 0; lim = 1; arpOn = false; arpCtr = 0; arpIdx = -1; arpDir = 1; arpPlaying.clear();
-        dTime = -1; rack.reset();
+        dTime = -1; rack.reset(); outStage.reset(); smInit = false; ageOs[0].reset(); ageOs[1].reset(); ageDly.reset(); tapeG = 0.0f;
     }
+    OutputStage outStage;
+    OsSat8 ageOs[2];
+    vv::dsp::LinDelay ageDly;
+    bool bypassed = false, smInit = false;
+    float smVolDb = -6;
+    float tapeG = 0.0f;
     void setParams (const Params& np)
     {
-        P = np;
+        // 1.4.0: continuous controls glide toward their targets (about 8 ms) so host automation and macro moves never step
+        T = np;
+        if (! smInit) { P = T; smInit = true; }
+        else
+        {
+            P.w1 = T.w1; P.w2 = T.w2; P.fType = T.fType; P.uni = T.uni; P.drag = T.drag; P.lfoShape = T.lfoShape;
+            P.arp = T.arp; P.arpMode = T.arpMode; P.arpDiv = T.arpDiv; P.arpOct = T.arpOct; P.voices = T.voices;
+            P.bpm = T.bpm; P.bendRange = T.bendRange; P.tpLimit = T.tpLimit;
+            for (int k = 0; k < fx::kSlots; ++k) P.fx[(size_t) k].type = T.fx[(size_t) k].type;
+        }
         rack.setup (P.fx);
         P.uni = std::clamp (P.uni, 1, kMaxUni); P.voices = std::clamp (P.voices, 1, kMaxVoices);
         P.bits = std::clamp (P.bits, 2.0f, 16.0f); P.crushHz = std::clamp (P.crushHz, 200.0f, 48000.0f);
@@ -231,34 +263,69 @@ public:
         int act = 0; for (auto& v : voice) if (v.active()) ++act;
         activeVoices.store (act, std::memory_order_relaxed);
         post (L, R, n);
+        outStage.process (L, R, n, P.tpLimit, bypassed);
+        float pk = 0; for (int i = 0; i < n; ++i) pk = std::max (pk, std::max (std::fabs (L[i]), std::fabs (R[i])));
+        outPeak.store (std::max (pk, outPeak.load (std::memory_order_relaxed) * 0.9f), std::memory_order_relaxed);
     }
+    // 1.4.0 verification hook: run an external signal through the post chain (CHIP / TAPE / FX rack / delay / reverb / volume)
+    // and the output stage, so PDC can be measured with a deterministic impulse instead of a random-phase oscillator onset.
+    void renderPostChain (float* L, float* R, int n) { post (L, R, n); outStage.process (L, R, n, P.tpLimit, bypassed); }
+    // 1.4.0: 6 ms always-on tape delay line + 1 ms output-stage look-ahead + the measured peak delay of the always-on
+    // oversampling stages / their plain-delay stand-ins (Tape Age + 4 FX slots, measured impulse peak 39 samples at 48 kHz). Constant in every mode.
+    int latencySamples() const { return outStage.latency() + (int) std::lround (0.006 * sr) + (int) std::lround (39.0 * sr / 48000.0); }
+    void setBypassed (bool b) { bypassed = b; }
 
 private:
-    struct DriveOS : cmx::Oversampler { DriveOS() { setFactor (4); } };
+    struct DriveOS : cmx::Oversampler { DriveOS() { setFactor (2); } };   // 1.4.0: extra 2x around the drive (8x effective)
     // tanh drive, 4x polyphase-IIR oversampled with first-order antiderivative anti-aliasing (log-cosh): high driven notes no longer fold
     // harmonics back as inharmonic fizz. Zero reported latency (minimum-phase IIR halfbands, a fraction of a sample of group delay).
     template <class V>
     static float driveAA (V& v, float in, float drv)
     {
-        float hi[16]; v.os.up (in, hi);
-        for (int k = 0; k < v.os.factor(); ++k)
-        {
-            const double u = (double) hi[k] * drv, d = u - v.dxp;
-            const double y = std::abs (d) < 1.0e-6 ? std::tanh (0.5 * (u + v.dxp)) : (lcosh (u) - lcosh (v.dxp)) / d;
-            v.dxp = u; hi[k] = (float) y;
-        }
-        return v.os.down (hi);
+        const double u = (double) in * drv, d = u - v.dxp;
+        const double lp = v.lcp; const double lc = lcosh (u); v.lcp = lc;
+        const double y = std::abs (d) < 1.0e-6 ? std::tanh (0.5 * (u + v.dxp)) : (lc - lp) / d;
+        v.dxp = u;
+        return (float) y;
     }
-    static double lcosh (double u) { const double a = std::abs (u); return a + std::log1p (std::exp (-2.0 * a)) - 0.6931471805599453; }
+    static double lcosh (double u)
+    {
+        static constexpr double c[10] = { 0.4054651037929905, 0.33333334070159404, -0.055555342056717714, 0.01234553332468038, -0.0030881011462117391, 0.00082384731552337756, -0.00022403659442718228, 6.3538886830570229e-05, -2.4029183444418794e-05, 7.3293441583517844e-06 };
+        const double a = std::abs (u);
+        if (a > 20.0) return a - 0.6931471805599453;
+        const double x = 2.0 * std::exp (-2.0 * a) - 1.0;
+        return a + (c[0] + x * (c[1] + x * (c[2] + x * (c[3] + x * (c[4] + x * (c[5] + x * (c[6] + x * (c[7] + x * (c[8] + x * (c[9])))))))))) - 0.6931471805599453;
+    }
     struct Voice
     {
-        DriveOS os; double dxp = 0;
+        DriveOS os; double dxp = 0, lcp = 0;
+        cmx::Oversampler dn4, dn4b, dn2, dn2b, dn8, dn8b; double aaZ1[2][4] {}, aaZ2[2][4] {};   // 1.4.0: 8x -> 1x decimation + Nyquist guard
         int note = -1; float vel = 1, pitch = 60, target = 60, t = 0; bool gate = false, held = false; uint64_t age = 0;
         Env amp, fenv; std::array<double, kMaxUni> ph1 {}, ph2 {}; double pwmPh = 0;
         std::array<double, kMaxUni> inc1 {}, inc2 {}; std::array<float, kMaxUni> gl {}, gr {};
         SVF f1, f2; std::array<SVF, 3> fm; Rng rng; float nLp = 0, pwNow = 0.5f, fG = 0.1f, fK = 1.4f;
         bool active() const { return amp.st != Env::idle; }
     };
+    // 8th-order elliptic anti-aliasing guard LPF at 2x rate (flat +-0.05 dB to 19.9 kHz, -65 dB at 24 kHz), as in FALLOUT 1.1.0
+    float aaGuard2x (Voice& v, float in, int ch) noexcept
+    {
+        static constexpr double sos[4][5] = {
+            {0.0122446629, 0.0215046918, 0.0122446629, -0.8784000668, 0.2481424784},
+            {1.0, 0.7430929679, 1.0, -0.6995727099, 0.4961106939},
+            {1.0, 0.1528600848, 1.0, -0.5297373383, 0.7519814796},
+            {1.0, -0.0605944807, 1.0, -0.4557319160, 0.9275786286},
+        };
+        double x = (double) in;
+        for (int s = 0; s < 4; ++s)
+        {
+            const double y = sos[s][0] * x + v.aaZ1[ch][s];
+            v.aaZ1[ch][s] = sos[s][1] * x - sos[s][3] * y + v.aaZ2[ch][s];
+            v.aaZ2[ch][s] = sos[s][2] * x - sos[s][4] * y;
+            x = y;
+        }
+        return clean ((float) x);
+    }
+
     struct RvLine { std::vector<float> buf; float base = 1000; int w = 0; float lp = 0; };
 
     void play (int note, float vel)
@@ -303,7 +370,7 @@ private:
         if (! wasActive)
         {
             for (int u = 0; u < kMaxUni; ++u) { v.ph1[(size_t) u] = 0.5 + 0.5 * v.rng.next(); v.ph2[(size_t) u] = 0.5 + 0.5 * v.rng.next(); }
-            v.f1.reset(); v.f2.reset(); for (auto& f : v.fm) f.reset(); v.nLp = 0;
+            v.f1.reset(); v.f2.reset(); for (auto& f : v.fm) f.reset(); v.nLp = 0; v.dn8.reset(); v.dn8b.reset(); v.dn4.reset(); v.dn4b.reset(); v.dn2.reset(); v.dn2b.reset(); for (int c = 0; c < 2; ++c) for (int q = 0; q < 4; ++q) v.aaZ1[c][q] = v.aaZ2[c][q] = 0; v.dxp = 0; v.lcp = 0;
         }
         v.amp.on(); v.fenv.on();
         lastNote = note;
@@ -336,8 +403,39 @@ private:
         play (seq[(size_t) arpIdx], heldVel); arpPlaying.push_back (seq[(size_t) arpIdx]);
     }
 
+    static void glide (float& v, float t, float c) { v += (t - v) * c; if (std::fabs (t - v) < 1.0e-6f * (1.0f + std::fabs (t))) v = t; }
+    void smoothParams()
+    {
+        const float c = 1.0f - std::exp (-(float) kCtl / (0.008f * sr));
+        glide (P.oct1, T.oct1, c); glide (P.semi2, T.semi2, c); glide (P.fine2, T.fine2, c); glide (P.lvl1, T.lvl1, c); glide (P.lvl2, T.lvl2, c);
+        glide (P.pw, T.pw, c); glide (P.pwm, T.pwm, c); glide (P.pwmRate, T.pwmRate, c);
+        glide (P.detune, T.detune, c); glide (P.width, T.width, c);
+        glide (P.noise, T.noise, c); glide (P.noiseTone, T.noiseTone, c);
+        glide (P.vox, T.vox, c); glide (P.vowel, T.vowel, c); glide (P.voxMove, T.voxMove, c);
+        glide (P.cutoff, T.cutoff, c); glide (P.reso, T.reso, c); glide (P.drive, T.drive, c); glide (P.fEnv, T.fEnv, c); glide (P.fKey, T.fKey, c);
+        glide (P.fA, T.fA, c); glide (P.fD, T.fD, c); glide (P.fS, T.fS, c);
+        glide (P.aA, T.aA, c); glide (P.aD, T.aD, c); glide (P.aS, T.aS, c); glide (P.aR, T.aR, c);
+        glide (P.drop, T.drop, c); glide (P.dropTime, T.dropTime, c); glide (P.dragAmt, T.dragAmt, c);
+        glide (P.wow, T.wow, c); glide (P.flutter, T.flutter, c); glide (P.age, T.age, c);
+        glide (P.bits, T.bits, c); glide (P.crushHz, T.crushHz, c); glide (P.chipMix, T.chipMix, c);
+        glide (P.lfoRate, T.lfoRate, c); glide (P.lfoCut, T.lfoCut, c); glide (P.lfoPitch, T.lfoPitch, c);
+        glide (P.arpGate, T.arpGate, c); glide (P.glide, T.glide, c);
+        glide (P.dlyFb, T.dlyFb, c); glide (P.dlyMix, T.dlyMix, c);
+        glide (P.revSize, T.revSize, c); glide (P.revMix, T.revMix, c); glide (P.revDark, T.revDark, c);
+        glide (P.volumeDb, T.volumeDb, c);
+        bool fxChanged = false;
+        for (int k = 0; k < fx::kSlots; ++k)
+        {
+            auto& a = P.fx[(size_t) k]; const auto& b = T.fx[(size_t) k];
+            glide (a.a, b.a, c); glide (a.b, b.b, c); glide (a.mix, b.mix, c);
+            fxChanged = true;
+        }
+        if (fxChanged) rack.setup (P.fx);
+        smVolDb = P.volumeDb;
+    }
     void control()
     {
+        smoothParams();
         const float ds = dragScale(), dt = (float) kCtl / sr;
         // arpeggiator (control-rate clock: 1/3 ms resolution)
         if (P.arp)
@@ -390,9 +488,9 @@ private:
             float fc = P.cutoff * std::pow (2.0f, P.fEnv * fe * 6.0f + P.fKey * (v.pitch - 60.0f) / 12.0f + P.lfoCut * lv * 3.0f);
             fc = std::clamp (fc, 20.0f, sr * 0.45f);
             lastCut = fc;
-            v.fG = std::tan (kPif * fc / sr); v.fK = 2.0f - 1.96f * std::clamp (P.reso, 0.0f, 1.0f);
+            v.fG = std::tan (kPif * fc / (sr * (float) OS)); v.fK = 2.0f - 1.96f * std::clamp (P.reso, 0.0f, 1.0f);
             v.f1.set (v.fG, v.fK); v.f2.set (v.fG, P.fType == FilterType::lp24 ? std::max (v.fK, 0.9f) : v.fK);
-            for (int k = 0; k < 3; ++k) v.fm[(size_t) k].set (std::tan (kPif * std::min (fr[k], sr * 0.45f) / sr), 1.0f / (k == 2 ? 10.0f : 7.0f));
+            for (int k = 0; k < 3; ++k) v.fm[(size_t) k].set (std::tan (kPif * std::min (fr[k], sr * 0.45f) / (sr * (float) OS)), 1.0f / (k == 2 ? 10.0f : 7.0f));
             v.f1.sanitize(); v.f2.sanitize(); for (auto& f : v.fm) f.sanitize(); v.nLp = clean (v.nLp);
         }
         dispCut.store (lastCut, std::memory_order_relaxed);
@@ -403,45 +501,66 @@ private:
         const int U = P.uni;
         const float lvl1 = P.lvl1, lvl2 = P.lvl2, pw = v.pwNow;
         const float velG = 1.0f - 0.5f * (1.0f - v.vel);
-        const float nA = 0.02f + 0.9f * P.noiseTone * P.noiseTone;
+        const float nA = 1.0f - std::pow (1.0f - (0.02f + 0.9f * P.noiseTone * P.noiseTone), 1.0f / (float) OS);   // same tone at 16x
         const float drv = 1.0f + P.drive * 7.0f, drvN = 1.0f / std::sqrt (drv);
         const float vox = P.vox;
+        // 1.4.0 CPU fix: 4x voice oversampling (was 16x), polyBLEP/polyBLAMP oscillators keep aliasing low
         for (int i = 0; i < n; ++i)
         {
-            float l = 0, r = 0;
-            for (int u = 0; u < U; ++u)
+            float d16[2][4] {}, d2[2][2] {};
+            for (int k = 0; k < OS; ++k)
             {
-                auto& p1 = v.ph1[(size_t) u]; auto& p2 = v.ph2[(size_t) u];
-                const double d1 = v.inc1[(size_t) u], d2 = v.inc2[(size_t) u];
-                float s = 0;
-                if (lvl1 > 0) s += lvl1 * oscSample (P.w1, p1, d1, pw);
-                if (lvl2 > 0) s += lvl2 * oscSample (P.w2, p2, d2, 1.0f - pw);
-                p1 += d1; if (p1 >= 1.0) p1 -= 1.0;
-                p2 += d2; if (p2 >= 1.0) p2 -= 1.0;
-                l += s * v.gl[(size_t) u]; r += s * v.gr[(size_t) u];
+                float l = 0, r = 0;
+                for (int u = 0; u < U; ++u)
+                {
+                    auto& p1 = v.ph1[(size_t) u]; auto& p2 = v.ph2[(size_t) u];
+                    const double d1 = v.inc1[(size_t) u] / OS, d2i = v.inc2[(size_t) u] / OS;
+                    float smp = 0;
+                    if (lvl1 > 0) smp += lvl1 * oscSample (P.w1, p1, d1, pw);
+                    if (lvl2 > 0) smp += lvl2 * oscSample (P.w2, p2, d2i, 1.0f - pw);
+                    p1 += d1; if (p1 >= 1.0) p1 -= 1.0;
+                    p2 += d2i; if (p2 >= 1.0) p2 -= 1.0;
+                    l += smp * v.gl[(size_t) u]; r += smp * v.gr[(size_t) u];
+                }
+                float m = 0.5f * (l + r), side = 0.5f * (l - r);
+                if (P.noise > 0) { v.nLp += (v.rng.next() - v.nLp) * nA; m += P.noise * v.nLp * (1.2f - P.noiseTone * 0.6f); }
+                if (vox > 0)
+                {
+                    const float fsum = v.fm[0].band (m) + 0.55f * v.fm[1].band (m) + 0.3f * v.fm[2].band (m);
+                    m = m * (1.0f - vox) + fsum * vox * 2.2f;
+                    side *= (1.0f - 0.5f * vox);
+                }
+                // drive + filter on the mid; the unison side signal is scaled down with the cutoff (the stereo spread follows the filter)
+                float x;
+                if (P.drive > 1.0e-4f)
+                {
+                    // 1.4.0: lightweight 2x up/down around the drive nonlinearity (effective 8x) so driven high notes stay <= -60 dB aliasing
+                    float hi[2]; v.os.up (m, hi);
+                    hi[0] = driveAA (v, hi[0], drv); hi[1] = driveAA (v, hi[1], drv);
+                    x = v.os.down (hi) * drvN;
+                }
+                else x = driveAA (v, m, drv) * drvN;
+                float lp, bp, hp; v.f1.tick (x, lp, bp, hp);
+                float y;
+                switch (P.fType)
+                {
+                    case FilterType::lp24: { float l2, b2, h2; v.f2.tick (lp, l2, b2, h2); y = l2; break; }
+                    case FilterType::lp12: y = lp; break;
+                    case FilterType::bp: y = bp * v.fK; break;
+                    default: y = hp; break;
+                }
+                const float sy = side * std::min (1.0f, v.fG * 2.0f * OS + (P.fType == FilterType::hp ? 1.0f : 0.0f));
+                d16[0][k] = y + sy; d16[1][k] = y - sy;
             }
-            float m = 0.5f * (l + r), side = 0.5f * (l - r);
-            if (P.noise > 0) { v.nLp += (v.rng.next() - v.nLp) * nA; m += P.noise * v.nLp * (1.2f - P.noiseTone * 0.6f); }
-            if (vox > 0)
-            {
-                const float fsum = v.fm[0].band (m) + 0.55f * v.fm[1].band (m) + 0.3f * v.fm[2].band (m);
-                m = m * (1.0f - vox) + fsum * vox * 2.2f;
-                side *= (1.0f - 0.5f * vox);
-            }
-            // drive + filter on the mid; the unison side signal is scaled down with the cutoff (the stereo spread follows the filter)
-            const float x = driveAA (v, m, drv) * drvN;
-            float lp, bp, hp; v.f1.tick (x, lp, bp, hp);
-            float y;
-            switch (P.fType)
-            {
-                case FilterType::lp24: { float l2, b2, h2; v.f2.tick (lp, l2, b2, h2); y = l2; break; }
-                case FilterType::lp12: y = lp; break;
-                case FilterType::bp: y = bp * v.fK; break;
-                default: y = hp; break;
-            }
-            const float sy = side * std::min (1.0f, v.fG * 2.0f + (P.fType == FilterType::hp ? 1.0f : 0.0f));
+            // 4x -> 2x (2:1 decimation), Nyquist guard at 2x, 2x -> 1x
+            for (int c = 0; c < 2; ++c)
+                for (int h = 0; h < 2; ++h)
+                {
+                    const float e = c == 0 ? v.dn4.down (d16[0] + 2 * h) : v.dn4b.down (d16[1] + 2 * h);
+                    d2[c][h] = aaGuard2x (v, e, c);
+                }
             const float a = v.amp.tick() * velG * 0.32f; v.fenv.tick();
-            L[i] += (y + sy) * a; R[i] += (y - sy) * a;
+            L[i] += v.dn2.down (d2[0]) * a; R[i] += v.dn2b.down (d2[1]) * a;
         }
     }
 
@@ -457,7 +576,8 @@ private:
         const float ds = dragScale();
         const bool chip = P.chipMix > 0.0001f;
         const float q = std::pow (2.0f, P.bits - 1.0f), crInc = std::min (1.0f, P.crushHz / sr);
-        const bool tape = P.wow > 0 || P.flutter > 0 || P.age > 0;
+        const bool tapeAge = P.age > 0;
+        const bool tape = true;   // 1.4.0: the tape delay line (6 ms base) always runs so the latency never depends on WOW / FLUTTER / AGE
         const float ageA = 1.0f - std::exp (-2.0f * kPif * (18000.0f - 15000.0f * P.age) / sr);
         const bool dly = P.dlyMix > 0.0001f && ! dlyL.empty();
         const float dTarget = std::clamp (P.dlyTime * ds, 0.01f, 2.5f) * sr;
@@ -468,7 +588,7 @@ private:
         const float rA = 1.0f - std::exp (-2.0f * kPif * (9000.0f - 7600.0f * P.revDark) / sr);
         std::array<float, 8> rg, rlen;
         for (int k = 0; k < 8; ++k) { rlen[(size_t) k] = std::min ((float) rv[(size_t) k].buf.size() - 4.0f, rv[(size_t) k].base * size); rg[(size_t) k] = std::pow (10.0f, -3.0f * rlen[(size_t) k] / (sr * rt)); }
-        const float vol = dbToGain (P.volumeDb), thr = 0.944f;
+        const float vol = dbToGain (smVolDb);
         float pk = 0;
         int sp = scopePos.load (std::memory_order_relaxed);
         for (int i = 0; i < n; ++i)
@@ -489,7 +609,18 @@ private:
                 tapeL[(size_t) tapeW] = l; tapeR[(size_t) tapeW] = r;
                 l = readFrac (tapeL, tapeW, d); r = readFrac (tapeR, tapeW, d + 3.0f);
                 tapeW = (tapeW + 1) % (int) tapeL.size();
-                if (P.age > 0)
+                {
+                    const bool wantTape = P.wow > 0 || P.flutter > 0 || P.age > 0;
+                    const float step = 1.0f / (0.010f * sr);
+                    tapeG = wantTape ? std::min (1.0f, tapeG + step) : std::max (0.0f, tapeG - step);
+                    if (tapeG < 1.0f)   // ~10 ms crossfade between the plain 6 ms delay and the modulated tape read
+                    {
+                        const float pl = readFrac (tapeL, tapeW, 0.006f * sr), pr = readFrac (tapeR, tapeW, 0.006f * sr);
+                        const float g = 0.5f - 0.5f * std::cos (kPif * tapeG);
+                        l = pl + (l - pl) * g; r = pr + (r - pr) * g;
+                    }
+                }
+                if (tapeAge)
                 {
                     // Tape Age saturates and adds hiss, but the hiss follows the sound: it is
                     // scaled by a short envelope of the tape input plus leftover delay/reverb
@@ -524,12 +655,16 @@ private:
                     {
                         const float gate = ageEnv / (ageEnv + 1.0e-8f);
                         const float hiss = P.age * 0.003f * gate;
-                        l = std::tanh (ageL * sat) / sat * (1.0f + P.age * 0.6f) + tapeRng.next() * hiss;
-                        r = std::tanh (ageR * sat) / sat * (1.0f + P.age * 0.6f) + tapeRng.next() * hiss;
+                        // 1.4.0: tape saturation runs 8x oversampled (tanh at the base rate aliased on high notes)
+                        const float st = sat, ag = 1.0f + P.age * 0.6f;
+                        l = ageOs[0].process (ageL, [st, ag] (float v) { return std::tanh (v * st) / st * ag; }) + tapeRng.next() * hiss;
+                        r = ageOs[1].process (ageR, [st, ag] (float v) { return std::tanh (v * st) / st * ag; }) + tapeRng.next() * hiss;
                     }
                 }
             }
-            if (rack.active()) rack.process (l, r);
+            // 1.4.0: AGE off -> plain delay of the same latency instead of running the 8x oversampler linearly
+            if (! tapeAge) ageDly.process (l, r);
+            rack.process (l, r);   // 1.4.0: always, so the slots linear OS latency is constant
             if (dly)
             {
                 dTime += (dTarget - dTime) * 0.0005f;
@@ -561,12 +696,7 @@ private:
                 r = r * (1.0f - 0.5f * P.revMix) + wr * P.revMix * 0.6f;
             }
             l = clean (l * vol); r = clean (r * vol);
-            // limiter: instant attack, 150 ms release, then a hard ceiling for safety
-            const float a = std::max (std::fabs (l), std::fabs (r));
-            const float want = a > thr ? thr / a : 1.0f;
-            lim = want < lim ? want : lim + (1.0f - lim) * (1.0f - std::exp (-1.0f / (0.15f * sr)));
-            l = std::clamp (l * lim, -thr, thr); r = std::clamp (r * lim, -thr, thr);
-            L[i] = l; R[i] = r;
+            L[i] = l; R[i] = r;   // 1.4.0: the output stage (bass mono, DC block, TP limiter, bypass) runs after this
             pk = std::max (pk, std::max (std::fabs (l), std::fabs (r)));
             if ((i & 1) == 0) { scope[(size_t) sp].store (0.5f * (l + r), std::memory_order_relaxed); sp = (sp + 1) % kScope; }
         }
@@ -575,7 +705,7 @@ private:
         crushL = clean (crushL); crushR = clean (crushR); dlyLp[0] = clean (dlyLp[0]); dlyLp[1] = clean (dlyLp[1]); ageL = clean (ageL); ageR = clean (ageR); ageEnv = clean (ageEnv);
     }
 
-    Params P;
+    Params P, T;
     fx::Rack rack;
     float sr = 48000;
     std::array<Voice, kMaxVoices> voice;

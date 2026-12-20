@@ -20,6 +20,7 @@ public:
     void releaseResources() override {}
     bool isBusesLayoutSupported (const BusesLayout&) const override;
     void processBlock (juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
+    void processBlockBypassed (juce::AudioBuffer<float>&, juce::MidiBuffer&) override;   // 1.4.0: clickless ~10 ms bypass fade
 
     juce::AudioProcessorEditor* createEditor() override;
     bool hasEditor() const override { return true; }
@@ -41,10 +42,12 @@ public:
     std::atomic<double> hostBpm { 120.0 };   // tempo for the arp and the delay display (host tempo when there is one)
     vv::PresetManager presets;
     void reset() override { engine.reset(); }
+    void processBlockInternal (juce::AudioBuffer<float>&, juce::MidiBuffer&, bool bypassed);
 
     // display
     float outLevel() const noexcept { return engine.outPeak.load (std::memory_order_relaxed); }
     const vv::dsp::Engine& dspEngine() const noexcept { return engine; }
+    vv::dsp::Engine& dspEngineForTest() noexcept { return engine; }   // offline verification renderer only
     vv::dsp::Params currentParams() const;
     // 1.1.0 macros: 8 knobs with user-editable names (kept in the session state and in user presets)
     static constexpr int kMacros = 8;

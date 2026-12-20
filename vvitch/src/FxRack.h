@@ -1,6 +1,7 @@
 #pragma once
 // VVITCH 1.1.0 FX RACK: four insert slots after CHIP / TAPE and before the dark delay + reverb.
 // Each slot: a type, two controls (A, B: their meaning depends on the type) and a dry / wet mix. Off slots cost nothing.
+#include "OsSat.h"
 #include <array>
 #include <vector>
 #include <cmath>
@@ -30,7 +31,7 @@ public:
         for (auto& b : buf) std::fill (b.begin(), b.end(), 0.0f);
         w = 0; ph = 0; env = 0; fbL = fbR = 0; lpL = lpR = 0; hpL = hpR = 0; bassL = bassR = 0; toneL = toneR = 0;
         for (auto& a : ap) a = {};
-        lastType = -1;
+        lastType = -1; osd[0].reset(); osd[1].reset(); dly.reset();
     }
     void setup (const SlotParams& p)
     {
@@ -53,7 +54,11 @@ public:
 
     void process (float& l, float& r)
     {
-        if (! active()) return;
+        if (! active())   // 1.4.0: slot off -> plain delay of the same latency instead of running the 8x oversampler
+        {
+            dly.process (l, r);
+            return;
+        }
         const float dl = l, dr = r, a = std::clamp (P.a, 0.0f, 1.0f), b = std::clamp (P.b, 0.0f, 1.0f);
         float wl = l, wr = r;
         switch (P.type)
@@ -84,7 +89,10 @@ public:
             }
             case kDistort:
             {
-                wl = std::tanh (l * drv) / std::sqrt (drv) * 1.3f; wr = std::tanh (r * drv) / std::sqrt (drv) * 1.3f;
+                // 1.4.0: 8x oversampled tanh (was aliasing badly on high notes)
+                const float d = drv, n = 1.0f / std::sqrt (drv) * 1.3f;
+                wl = osd[0].process (l, [d, n] (float v) { return std::tanh (v * d) * n; });
+                wr = osd[1].process (r, [d, n] (float v) { return std::tanh (v * d) * n; });
                 toneL += (wl - toneL) * toneA; toneR += (wr - toneR) * toneA; wl = toneL; wr = toneR;
                 break;
             }
@@ -115,6 +123,7 @@ public:
             }
             default: break;
         }
+        if (P.type != kDistort) dly.process (wl, wr);   // 1.4.0: non-distortion slot -> plain delay of the same latency
         const float mx = std::clamp (P.mix, 0.0f, 1.0f);
         l = clean (dl + (wl - dl) * mx); r = clean (dr + (wr - dr) * mx);
         (void) a;
@@ -131,6 +140,8 @@ private:
         return b[(size_t) (i0 % n)] * (1 - f) + b[(size_t) i1] * f;
     }
     static float ap1 (float& z, float x, float c) { const float y = c * x + z; z = x - c * y; z = clean (z); return y; }
+    vv::dsp::OsSat8 osd[2];
+    vv::dsp::LinDelay dly;
     SlotParams P; float sr = 48000; int lastType = -1;
     std::array<std::vector<float>, 2> buf; int w = 0; float ph = 0, fbL = 0, fbR = 0;
     std::array<std::array<float, 2>, 4> ap {};
