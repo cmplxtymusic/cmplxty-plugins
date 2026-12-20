@@ -122,10 +122,10 @@ struct SincTables
     // 24-tap Kaiser (beta = 9.0) windowed-sinc resampler, 256 phases (single dot product, >85 dB anti-aliasing)
     static constexpr int kBands = 17, kPhases = 128, kTaps = 20, kHalf = 10;
     // 12-tap Blackman-windowed sinc for 4x ITU-R BS.1770 true-peak detection
-    static constexpr int kTpTaps = 12, kTpHalf = 6;
+    static constexpr int kTpTaps = 32, kTpHalf = 16, kTpOs = 8;
 
     std::array<std::array<std::array<float, kTaps>, kPhases + 1>, kBands> resamp {};
-    std::array<std::array<float, kTpTaps>, 3> tp4 {};   // phases 0.25, 0.50, 0.75
+    std::array<std::array<float, kTpTaps>, kTpOs - 1> tp4 {};
 
     SincTables()
     {
@@ -150,21 +150,21 @@ struct SincTables
                 for (int t = 0; t < kTaps; ++t) resamp[(size_t) b][(size_t) p][(size_t) t] *= inv;
             }
         }
-        const double tpPh[3] = { 0.25, 0.50, 0.75 };
-        for (int q = 0; q < 3; ++q)
+        for (int q = 0; q < kTpOs - 1; ++q)
         {
+            const double ph = (double) (q + 1) / (double) kTpOs;
             double sum = 0.0;
             for (int t = 0; t < kTpTaps; ++t)
             {
-                const double x = (double) (t - kTpHalf + 1) - tpPh[q];
+                const double x = (double) (t - kTpHalf + 1) - ph;
                 const double s = std::fabs (x) < 1e-12 ? 1.0 : std::sin (kPi * x) / (kPi * x);
-                const double u = (x + (double) kTpHalf) / (double) kTpTaps;
-                const double w = (u > 0.0 && u < 1.0) ? (0.42 - 0.5 * std::cos (2.0 * kPi * u) + 0.08 * std::cos (4.0 * kPi * u)) : 0.0;
-                tp4[(size_t) q][(size_t) t] = (float) (s * w);
+                const double rr = x / (double) kTpHalf;
+                const double w = std::fabs (rr) <= 1.0 ? kaiserWin (rr, 9.0) : 0.0;
+                tp4[(size_t) q][(size_t) t] = s * w;
                 sum += s * w;
             }
-            const float inv = sum > 0.0 ? (float) (1.0 / sum) : 1.0f;
-            for (int t = 0; t < kTpTaps; ++t) tp4[(size_t) q][(size_t) t] *= inv;
+            const double inv = sum > 0.0 ? 1.0 / sum : 1.0;
+            for (int t = 0; t < kTpTaps; ++t) tp4[(size_t) q][(size_t) t] = (float) (tp4[(size_t) q][(size_t) t] * inv);
         }
     }
 
@@ -193,21 +193,18 @@ struct SincTables
         return acc0 + (acc1 - acc0) * a;
     }
 
-    inline float tp4x (const float h[kTpTaps], int w) const noexcept
+    // h2 is the doubled history (h2[k] == h2[k + kTpTaps]), oldest sample at w, so the
+    // dot products run over contiguous memory (same sums, same order as the ring walk).
+    inline float tp4x (const float* h2, int w) const noexcept
     {
-        const int i0 = (w + kTpHalf - 1) % kTpTaps;
-        const int i1 = (w + kTpHalf) % kTpTaps;
-        float pk = std::max (std::fabs (h[i0]), std::fabs (h[i1]));
-        for (int q = 0; q < 3; ++q)
+        const float* s = h2 + w;
+        float pk = std::max (std::fabs (s[kTpHalf - 1]), std::fabs (s[kTpHalf]));
+        for (int q = 0; q < SincTables::kTpOs - 1; ++q)
         {
             const float* t = tp4[(size_t) q].data();
             float acc = 0.0f;
-            int j = w;
             for (int i = 0; i < kTpTaps; ++i)
-            {
-                acc += h[j] * t[i];
-                if (++j == kTpTaps) j = 0;
-            }
+                acc += s[i] * t[i];
             pk = std::max (pk, std::fabs (acc));
         }
         return pk;
@@ -351,6 +348,7 @@ public:
 
         // 2-stage 15 Hz DC blocker
         dcR = std::exp (-2.0 * kPi * 15.0 / sr);
+        pdcR = std::exp (-2.0 * kPi * 5.0 / sr);
 
         // 120 Hz LR4 side-only bass-mono HPF + exact phase-matched 2nd-order allpass on Mid
         {
@@ -385,11 +383,12 @@ public:
         vol = -1.0f;
         smPrimed = false;
         for (int c = 0; c < 2; ++c) dcX1[c] = dcY1[c] = dcX2[c] = dcY2[c] = 0.0;
+        for (int c = 0; c < 2; ++c) pdcX[c] = pdcY[c] = 0.0;
         for (int s = 0; s < 2; ++s) bmZ1[s] = bmZ2[s] = 0.0;
         apZ1 = apZ2 = 0.0;
         limL.fill (0.0f); limR.fill (0.0f); limA.fill (0.0f);
         limW = 0; limiter = 1.0f; limHold = 0;
-        for (int c = 0; c < 2; ++c) for (int k = 0; k < SincTables::kTpTaps; ++k) tpHist[c][k] = 0.0f;
+        for (int c = 0; c < 2; ++c) for (int k = 0; k < 2 * SincTables::kTpTaps; ++k) tpHist[c][k] = 0.0f;
         tpHw = 0;
         smTpOn = P.softClip ? 1.0f : 0.0f;
         smBypass = 0.0f;
@@ -504,6 +503,8 @@ public:
 
         tpHist[0][(size_t) tpHw] = l;
         tpHist[1][(size_t) tpHw] = r;
+        tpHist[0][(size_t) tpHw + SincTables::kTpTaps] = l;
+        tpHist[1][(size_t) tpHw + SincTables::kTpTaps] = r;
         if (++tpHw == SincTables::kTpTaps) tpHw = 0;
         const auto& tbl = sincTables();
         const float a4 = 1.02f * std::max (tbl.tp4x (tpHist[0], tpHw), tbl.tp4x (tpHist[1], tpHw));
@@ -517,7 +518,7 @@ public:
 
         float a = 0.0f;
         for (int k = 0; k < limLa; ++k) a = std::max (a, limA[(size_t) k]);
-        constexpr float thr = 0.861f;
+        constexpr float thr = 0.800f;
         const float want = a > thr ? (thr / a) : 1.0f;
         if (want < limiter)
         {
@@ -542,6 +543,22 @@ public:
         const float outGain = activeGain * (1.0f - byG);
         l = clean (dl * outGain);
         r = clean (dr * outGain);
+
+        // Post-limiter 5 Hz 1-pole DC blocker, blended in only while the TP limiter is on.
+        // Removes the DC that gain reduction adds on asymmetric hits. Runs on the delayed
+        // signal, so it adds no latency; the stage-1 ceiling leaves margin for its small
+        // intersample overshoot, so no stage follows it.
+        {
+            const double yl = (double) l - pdcX[0] + pdcR * pdcY[0]; pdcX[0] = (double) l; pdcY[0] = yl;
+            const double yr = (double) r - pdcX[1] + pdcR * pdcY[1]; pdcX[1] = (double) r; pdcY[1] = yr;
+            for (int c = 0; c < 2; ++c)
+            {
+                if (std::fabs (pdcY[c]) < 1e-24) pdcY[c] = 0.0;
+                if (std::fabs (pdcX[c]) < 1e-30) pdcX[c] = 0.0;
+            }
+            l = clean ((float) ((double) l + ((double) yl - (double) l) * (double) tpG));
+            r = clean ((float) ((double) r + ((double) yr - (double) r) * (double) tpG));
+        }
         reductionDb = tpG > 1e-4f ? -20.0f * std::log10 (std::max (activeGain, 1e-8f)) : 0.0f;
     }
 
@@ -713,6 +730,8 @@ private:
     bool smPrimed = false;
 
     double dcR = 0.998;
+    double pdcR = 0.9993;
+    double pdcX[2] {}, pdcY[2] {};
     double dcX1[2] {}, dcY1[2] {}, dcX2[2] {}, dcY2[2] {};
 
     double bmB0 = 1.0, bmB1 = 0.0, bmB2 = 0.0, bmA1 = 0.0, bmA2 = 0.0;
@@ -722,7 +741,7 @@ private:
     int limLa = 48, limW = 0, limHoldLen = 960, limHold = 0;
     float limiter = 1.0f, limAtkC = 0.2f, limRelC = 0.00014f;
     std::array<float, kMaxLookahead> limL {}, limR {}, limA {};
-    float tpHist[2][SincTables::kTpTaps] {};
+    float tpHist[2][2 * SincTables::kTpTaps] {};
     int tpHw = 0;
     float smTpOn = 1.0f, smBypass = 0.0f;
 };
