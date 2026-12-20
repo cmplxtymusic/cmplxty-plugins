@@ -79,7 +79,7 @@ public:
         for (auto& o : os) o.reset();
         for (auto& gq : nqGuard) gq.reset();
         for (auto& gq : nqDly) gq.reset();
-        foldPrev[0] = foldPrev[1] = gritPrev[0] = gritPrev[1] = fuzzPrev[0] = fuzzPrev[1] = 0.0f;
+        foldPrev[0] = foldPrev[1] = gritPrev[0] = gritPrev[1] = fuzzPrev[0] = fuzzPrev[1] = 0.0f; adaaInit[0] = adaaInit[1] = true;
         for (auto& d : drvDc) d.reset();
         toneLp[0].reset(); toneLp[1].reset();
         voc_reset();
@@ -133,7 +133,7 @@ private:
     // drive
     Oversampler8x os[2]; DCBlock drvDc[2];
     NyquistGuard nqGuard[2]; GuardDelay nqDly[2];
-    float foldPrev[2] = {}, gritPrev[2] = {}, fuzzPrev[2] = {};
+    float foldPrev[2] = {}, gritPrev[2] = {}, fuzzPrev[2] = {}; bool adaaInit[2] = { true, true };
     // tone
     OnePoleLP toneLp[2];
     // vocoder
@@ -341,16 +341,19 @@ private:
                 for (int k = 0; k < 8; ++k)
                 {
                     const float pre = o[k] * driveG + bias;
+                    if (adaaInit[ch]) { foldPrev[ch] = pre; fuzzPrev[ch] = pre; }   // pre-settle ADAA history: no startup tick
                     const float foldY = adaaFold (pre, foldPrev[ch]);
                     foldPrev[ch] = pre; fuzzPrev[ch] = pre;
                     float y = wC * shClip (pre) + wF * foldY + wZ * adaaFuzz (pre, fuzzPrev[ch]) - biasDC;
                     if (gritN > 0.001f)
                     {
                         const float gy = y * 2.4f;
+                        if (adaaInit[ch]) gritPrev[ch] = gy;
                         y += gritN * 0.5f * (adaaFold (gy, gritPrev[ch]) - y);
                         gritPrev[ch] = gy;
                     }
                     else gritPrev[ch] = y * 2.4f;
+                    adaaInit[ch] = false;
                     y *= driveComp;
                     y = nqGuard[ch].process (y);   // 1.1.0 linear-phase nyquist guard (8x domain, before decimation)
                     const float od = nqDly[ch].process (o[k]);   // same 24-sample guard delay on the un-shaped path
@@ -513,7 +516,8 @@ private:
             const float g = lerp (outPrev, outNow, t);
             float dl = dryDelay[0].readInt (latencySamples + 2), dr = dryDelay[1].readInt (latencySamples + 2);   // 1.1.0: dry aligned to the wet impulse peak (reported PDC)
             {
-                float fd[2] = { dl, dr };
+                // the filtered dry copy (low/high cut + DC) used while mix > 0 must sit 1 sample earlier to match the wet group delay
+                float fd[2] = { dryDelay[0].readInt (latencySamples + 1), dryDelay[1].readInt (latencySamples + 1) };
                 for (int ch = 0; ch < 2; ++ch)
                 {
                     float y = fd[ch];
