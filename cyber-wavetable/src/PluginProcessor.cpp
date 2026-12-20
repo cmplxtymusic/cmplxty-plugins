@@ -52,10 +52,12 @@ const cw::PDef kParams[] = {
     { "m2Src", "Mod 2 Source", 'c', 0, 7, 1, 1, 0.0f, "", CW_SRC }, { "m2Dst", "Mod 2 Target", 'c', 0, 14, 1, 1, 0.0f, "", CW_DST }, { "m2Amt", "Mod 2 Amount", 'f', -1.0f, 1.0f, 0.001f, 1.0f, 0.0f, "%" },
     { "m3Src", "Mod 3 Source", 'c', 0, 7, 1, 1, 0.0f, "", CW_SRC }, { "m3Dst", "Mod 3 Target", 'c', 0, 14, 1, 1, 0.0f, "", CW_DST }, { "m3Amt", "Mod 3 Amount", 'f', -1.0f, 1.0f, 0.001f, 1.0f, 0.0f, "%" },
     { "m4Src", "Mod 4 Source", 'c', 0, 7, 1, 1, 0.0f, "", CW_SRC }, { "m4Dst", "Mod 4 Target", 'c', 0, 14, 1, 1, 0.0f, "", CW_DST }, { "m4Amt", "Mod 4 Amount", 'f', -1.0f, 1.0f, 0.001f, 1.0f, 0.0f, "%" },
+    // 1.1.0: output true-peak limiter. Appended so existing parameter indices / host automation stay put.
+    { "tplimit",  "TP Limit -1 dBTP",  'b', 0, 1, 1, 1, 1.0f, "" },
 };
 enum I { aOn, aBank, aPos, aSemi, aFine, aUni, aDetune, aLevel, bOn, bBank, bPos, bSemi, bFine, bUni, bDetune, bLevel, sub, noise, width,
          fType, cutoff, reso, fDrive, fEnv, fKey, ampA, ampD, ampS, ampR, modA, modD, modS, modR, l1Shape, l1Rate, l2Shape, l2Rate,
-         voices, glide, volume, m1Src, kNumParams = m1Src + 12 };
+         voices, glide, volume, m1Src, tplimit = m1Src + 12, kNumParams };
 static_assert (sizeof (kParams) / sizeof (kParams[0]) == kNumParams, "parameter table and index enum disagree");
 } // namespace
 
@@ -87,6 +89,7 @@ cw::dsp::Params CyberWavetableProcessor::currentParams() const
     p.mA = val (modA) / 1000.0f; p.mD = val (modD) / 1000.0f; p.mS = val (modS); p.mR = val (modR) / 1000.0f;
     p.l1Shape = juce::jlimit (0, 4, (int) val (l1Shape)); p.l1Rate = val (l1Rate); p.l2Shape = juce::jlimit (0, 4, (int) val (l2Shape)); p.l2Rate = val (l2Rate);
     p.voices = juce::jlimit (1, 16, juce::roundToInt (val (voices))); p.glide = val (glide) / 1000.0f; p.volumeDb = val (volume);
+    p.tpLimit = val (tplimit) > 0.5f;
     for (int s = 0; s < cw::dsp::kSlots; ++s)
         p.mod[(size_t) s] = { juce::jlimit (0, 7, (int) val (m1Src + 3 * s)), juce::jlimit (0, 14, (int) val (m1Src + 3 * s + 1)), val (m1Src + 3 * s + 2) };
     return p;
@@ -97,7 +100,7 @@ void CyberWavetableProcessor::prepareToPlay (double sr, int block)
     engine.prepare (sr > 0 ? sr : 48000.0);
     engine.setParams (currentParams());
     scratchR.assign ((size_t) juce::jmax (block, 4096), 0.0f);
-    setLatencySamples (0);
+    setLatencySamples (engine.latencySamples());   // 1.1.0: constant 1 ms look-ahead of the output stage (TP on or off)
 }
 
 void CyberWavetableProcessor::handleMidi (const juce::MidiMessage& m)
@@ -116,7 +119,18 @@ void CyberWavetableProcessor::handleMidi (const juce::MidiMessage& m)
 
 void CyberWavetableProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi)
 {
+    processBlockInternal (buffer, midi, false);
+}
+
+void CyberWavetableProcessor::processBlockBypassed (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi)
+{
+    processBlockInternal (buffer, midi, true);
+}
+
+void CyberWavetableProcessor::processBlockInternal (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi, bool bypassed)
+{
     juce::ScopedNoDenormals noDenormals;
+    engine.setBypassed (bypassed);
     const int n = buffer.getNumSamples(), nch = buffer.getNumChannels();
     engine.setParams (currentParams());
     for (const int w = uiMidi.w.load(); uiMidi.r != w; ++uiMidi.r)

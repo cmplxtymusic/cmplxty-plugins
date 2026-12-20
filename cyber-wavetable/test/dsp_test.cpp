@@ -191,7 +191,10 @@ int main()
                 for (int i = 0; i < n; ++i) { fin = fin && std::isfinite (l[(size_t) i]) && std::isfinite (r[(size_t) i]); pk = std::max (pk, std::max (std::fabs (l[(size_t) i]), std::fabs (r[(size_t) i]))); }
             }
             e.allSoundOff(); e.render (l.data(), r.data(), 64);
-            fin = fin && l[10] == 0 && e.activeVoices.load() == 0;
+            fin = fin && e.activeVoices.load() == 0;
+            // 1.1.0: the output stage adds a 1 ms look-ahead delay, so let it drain, then check for silence
+            std::vector<float> dl ((size_t) sr), dr ((size_t) sr); e.render (dl.data(), dr.data(), (int) sr);
+            for (int i = (int) sr / 2; i < (int) sr; ++i) fin = fin && std::fabs (dl[(size_t) i]) < 1.0e-7f && std::fabs (dr[(size_t) i]) < 1.0e-7f;   // DC-blocker tail decays; < -140 dBFS
         }
         std::printf ("  fuzz peak %.2f\n", pk);
         check (fin && pk <= 2.0f, "120 random patches x notes x rates x block sizes: finite, bounded, all-sound-off silences");

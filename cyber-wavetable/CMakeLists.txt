@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(CyberWavetable VERSION 1.0.1 LANGUAGES C CXX)
+project(CyberWavetable VERSION 1.1.0 LANGUAGES C CXX)
 # Linux builds are for the tests only; the box sysroot has no libxi headers and plug-ins don't need XInput2 touch / pen input
 if(UNIX AND NOT APPLE)
     add_compile_definitions(JUCE_USE_XINPUT=0)
@@ -83,3 +83,12 @@ target_link_libraries(CyberWavetableScreenshot PRIVATE CWAssets juce::juce_audio
 target_compile_definitions(CyberWavetableScreenshot PUBLIC JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_MODAL_LOOPS_PERMITTED=1
     JUCE_STANDALONE_APPLICATION=0 CW_VERSION_STRING="${PROJECT_VERSION}")
 set_target_properties(CyberWavetableScreenshot PROPERTIES EXCLUDE_FROM_ALL TRUE)
+
+# 1.1.0 offline verification renderer (not installed, not part of the default CI build)
+juce_add_console_app(CyberWavetableRender PRODUCT_NAME "CyberWavetableRender")
+target_sources(CyberWavetableRender PRIVATE test/render.cpp src/PluginProcessor.cpp src/PluginEditor.cpp src/Layout.cpp src/Presets.cpp)
+target_include_directories(CyberWavetableRender PRIVATE src)
+target_link_libraries(CyberWavetableRender PRIVATE CWAssets juce::juce_audio_utils juce::juce_recommended_config_flags)
+target_compile_definitions(CyberWavetableRender PUBLIC JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_MODAL_LOOPS_PERMITTED=1
+    JUCE_STANDALONE_APPLICATION=0 CW_VERSION_STRING="${PROJECT_VERSION}")
+set_target_properties(CyberWavetableRender PROPERTIES EXCLUDE_FROM_ALL TRUE)

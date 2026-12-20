@@ -11,6 +11,8 @@
 #include <cstdint>
 #include <vector>
 #include "Oversampler.h"
+#include "OutputStage.h"
+#include "OsSat.h"
 
 namespace cw::dsp
 {
@@ -244,6 +246,7 @@ struct Params
     int voices = 8; float glide = 0, volumeDb = -6;
     std::array<Slot, kSlots> mod {};
     float bendRange = 2;
+    bool tpLimit = true;   // 1.1.0: TP LIMIT -1 dBTP output limiter (on by default)
 };
 
 // ---------------------------------------------------------------- engine
@@ -255,12 +258,17 @@ public:
 
     Engine() { (void) tables(); stack.reserve (128); }
 
-    void prepare (double sampleRate) { sr = (float) sampleRate; reset(); }
+    void prepare (double sampleRate) { sr = (float) sampleRate; outStage.prepare (sr); reset(); }
+    int latencySamples() const { return outStage.latency(); }   // 1.1.0: constant 1 ms look-ahead of the output stage
+    void setBypassed (bool b) { bypassed = b; }
+    // offline verification renderer: run a signal through the output stage only (PDC / post-chain checks)
+    void renderPostChain (float* L, float* R, int n) { outStage.process (L, R, n, P.tpLimit, bypassed); }
     void reset()
     {
         for (auto& v : voice) v = Voice();
         for (int i = 0; i < kMaxVoices; ++i) voice[(size_t) i].rng.s = 0x9e3779b9u * (uint32_t) (i + 1);
         stack.clear(); lfo1 = Lfo(); lfo2 = Lfo(); lfo2.rng.s = 777; sustain = false; bend = 0; wheel = 0; pressure = 0; lastNote = -1; ctr = 0; counter = 0;
+        outStage.reset(); volInit = false; drvSm = P.drive;
     }
     void setParams (const Params& np)
     {
@@ -331,39 +339,56 @@ public:
             for (auto& v : voice) if (v.active()) renderVoice (v, L + done, R + done, seg);
             done += seg; ctr -= seg;
         }
-        const float g = dbToGain (P.volumeDb);
+        // 1.1.0: volume smoothed per sample (~8 ms), no soft clip / clamp (float headroom passes cleanly with TP off),
+        // then the output stage: 120 Hz bass mono, DC blockers, -1 dBTP look-ahead limiter, clickless host bypass.
+        if (! volInit) { volG = dbToGain (P.volumeDb); volInit = true; }
+        const float volT = dbToGain (P.volumeDb);
+        const float vc = 1.0f - std::exp (-1.0f / (0.008f * sr));
         float pk = 0;
         for (int i = 0; i < n; ++i)
         {
-            float l = L[i] * g, r = R[i] * g;
-            l = soft (clean (l)); r = soft (clean (r));
-            L[i] = l; R[i] = r; pk = std::max (pk, std::max (std::fabs (l), std::fabs (r)));
+            volG += (volT - volG) * vc;
+            L[i] = clean (L[i] * volG); R[i] = clean (R[i] * volG);
         }
-        outPeak.store (std::max (pk, outPeak.load (std::memory_order_relaxed) * 0.9f), std::memory_order_relaxed);
+        outStage.process (L, R, n, P.tpLimit, bypassed);
+        for (int i = 0; i < n; ++i) pk = std::max (pk, std::max (std::fabs (L[i]), std::fabs (R[i])));
         int act = 0; for (auto& v : voice) act += v.active() ? 1 : 0;
         activeVoices.store (act, std::memory_order_relaxed);
     }
 
 private:
     struct OscState { double ph[kMaxUni] {}; float pos = 0, dPos = 0, gain = 0, dGain = 0; double inc[kMaxUni] {}; float gl[kMaxUni] {}, gr[kMaxUni] {}; int mip = 0, n = 1; };
-    struct DriveOS : cmx::Oversampler { DriveOS() { setFactor (4); } double xp = 0; };
-    // tanh drive, 4x polyphase-IIR oversampled with first-order antiderivative anti-aliasing (log-cosh): no inharmonic fizz on
-    // high driven notes. Zero reported latency (minimum-phase IIR halfbands).
+    // 1.1.0: tanh drive, 8x oversampled (OsSat8: 8x up, ADAA tanh, 8x->2x, elliptic Nyquist guard at 2x, 2x->1x) with
+    // first-order antiderivative anti-aliasing (log-cosh). Minimum-phase IIR: no integer latency to report.
+    struct DriveOS
+    {
+        OsSat8 os; double xp = 0;
+        float buf[16] {}; int w = 0;
+        void reset() { os.reset(); xp = 0; for (auto& b : buf) b = 0.0f; w = 0; }
+        // dry input delayed by kDryDelay samples to line up with the oversampled path
+        static constexpr int kDryDelay = 8;   // measured impulse peak of the linear OsSat8 path
+        float dryDelayed (float x)
+        {
+            buf[w] = x; int r = w - kDryDelay; if (r < 0) r += 16;
+            w = (w + 1) & 15;
+            return buf[r];
+        }
+    };
     static float driveAA (DriveOS& o, float in, float drv)
     {
-        float hi[16]; o.up (in, hi);
-        for (int k = 0; k < o.factor(); ++k)
+        return o.os.process (in, [&o, drv] (float hs)
         {
-            const double u = (double) hi[k] * drv, d = u - o.xp;
+            const double u = (double) hs * drv, d = u - o.xp;
             const double y = std::abs (d) < 1.0e-6 ? std::tanh (0.5 * (u + o.xp)) : (lcosh (u) - lcosh (o.xp)) / d;
-            o.xp = u; hi[k] = (float) y;
-        }
-        return o.down (hi);
+            o.xp = u;
+            return (float) y;
+        });
     }
     static double lcosh (double u) { const double a = std::abs (u); return a + std::log1p (std::exp (-2.0 * a)) - 0.6931471805599453; }
     struct Voice
     {
         DriveOS dos[2];
+        float driveMix = 0;   // 1.1.0: clickless dry/driven crossfade (~8 ms)
         int note = -1; bool gate = false, held = false; float vel = 0; uint64_t age = 0;
         float pitch = 60, target = 60;
         OscState A, B; double phSub = 0; double incSub = 0; float gSub = 0, dSub = 0, gNoise = 0, dNoise = 0, subL = 0.7f, subR = 0.7f;
@@ -372,7 +397,6 @@ private:
         bool active() const { return amp.st != Env::idle; }
     };
 
-    static float soft (float x) { const float a = std::fabs (x); return a <= 1.0f ? x : std::copysign (1.0f + std::tanh (a - 1.0f), x); }
 
     void start (Voice& v, int note, float vel)
     {
@@ -387,6 +411,7 @@ private:
             for (auto* o : { &v.A, &v.B }) for (int i = 0; i < kMaxUni; ++i) o->ph[i] = i == 0 ? 0.0 : (double) (v.rng.next() * 0.5f + 0.5f);
             v.phSub = 0; for (auto& f : v.f1) f.reset(); for (auto& f : v.f2) f.reset();
             v.fresh = true;
+            v.driveMix = P.drive > 0.001f ? 1.0f : 0.0f;   // 1.1.0: no fade-in on a fresh voice
         }
         v.amp.on(); v.mod.on();
     }
@@ -477,10 +502,14 @@ private:
     }
     void renderVoice (Voice& v, float* L, float* R, int n)
     {
-        const float drv = 1.0f + P.drive * 9.0f, drvN = 1.0f / std::sqrt (drv);
         const int ft = (int) P.fType;
+        const float mixT = P.drive > 0.001f ? 1.0f : 0.0f;
+        const float mixC = 1.0f - std::exp (-1.0f / (0.008f * sr));
+        const float drvC = 1.0f - std::exp (-1.0f / (0.008f * sr));
         for (int i = 0; i < n; ++i)
         {
+            const float drv = 1.0f + drvSm * 9.0f, drvNSm = 1.0f / std::sqrt (drv);
+            const bool driveActive = mixT > 0.0f || v.driveMix > 1.0e-4f;
             float al = 0, ar = 0, bl = 0, br = 0;
             if (v.A.gain > 0 || v.A.dGain != 0) oscTick (v.A, P.a.bank, al, ar); else { v.A.pos += v.A.dPos; for (int k = 0; k < v.A.n; ++k) { v.A.ph[k] += v.A.inc[k]; if (v.A.ph[k] >= 1) v.A.ph[k] -= 1; } }
             if (v.B.gain > 0 || v.B.dGain != 0) oscTick (v.B, P.b.bank, bl, br); else { v.B.pos += v.B.dPos; for (int k = 0; k < v.B.n; ++k) { v.B.ph[k] += v.B.inc[k]; if (v.B.ph[k] >= 1) v.B.ph[k] -= 1; } }
@@ -493,7 +522,22 @@ private:
             const float g = e * v.ampMul; v.ampMul += v.dAmpMul;
             for (int c = 0; c < 2; ++c)
             {
-                float s = P.drive > 0.001f ? driveAA (v.dos[c], x[c], drv) * drvN * 1.4f : x[c];
+                // 1.1.0: always run the 8x driven path (state stays warm), crossfade dry <-> driven over ~8 ms
+                float s;
+                if (driveActive)
+                {
+                    // 1.1.0: always run the 8x driven path (state stays warm), crossfade dry <-> driven over ~8 ms
+                    const float dry = v.dos[c].dryDelayed (x[c]);
+                    const float wet = driveAA (v.dos[c], x[c], drv) * drvNSm * 1.4f;
+                    s = dry + v.driveMix * (wet - dry);
+                }
+                else
+                {
+                    // drive off and faded out: plain 8-sample delay stands in for the (linear) oversampled path,
+                    // same delay, tiny CPU cost
+                    s = v.dos[c].dryDelayed (x[c]);
+                    v.dos[c].xp = (double) x[c] * drv;   // keep ADAA history continuous for when drive comes back
+                }
                 float lp, bp, hp; v.f1[c].tick (s, lp, bp, hp);
                 if (ft == 0) s = lp;
                 else if (ft == 1) { float l2, b2, h2; v.f2[c].tick (lp, l2, b2, h2); s = l2; }
@@ -501,12 +545,18 @@ private:
                 else s = hp;
                 x[c] = s * g;
             }
+            v.driveMix += (mixT - v.driveMix) * mixC;
+            drvSm += (P.drive - drvSm) * drvC;
             L[i] += x[0]; R[i] += x[1];
             if (! v.active()) break;
         }
     }
 
     Params P;
+    OutputStage outStage;
+    bool bypassed = false, volInit = false;
+    float volG = 0.5f;
+    float drvSm = 0.0f;
     float sr = 48000;
     std::array<Voice, kMaxVoices> voice {};
     std::vector<int> stack;

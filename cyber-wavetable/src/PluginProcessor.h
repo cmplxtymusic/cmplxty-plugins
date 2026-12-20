@@ -18,6 +18,7 @@ public:
     void releaseResources() override {}
     bool isBusesLayoutSupported (const BusesLayout&) const override;
     void processBlock (juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
+    void processBlockBypassed (juce::AudioBuffer<float>&, juce::MidiBuffer&) override;   // 1.1.0: clickless ~10 ms bypass fade
 
     juce::AudioProcessorEditor* createEditor() override;
     bool hasEditor() const override { return true; }
@@ -38,10 +39,12 @@ public:
     std::atomic<int> uiWidth { 0 }, uiHeight { 0 };
     cw::PresetManager presets;
     void reset() override { engine.reset(); }
+    void processBlockInternal (juce::AudioBuffer<float>&, juce::MidiBuffer&, bool bypassed);
 
     // display
     float outLevel() const noexcept { return engine.outPeak.load (std::memory_order_relaxed); }
     const cw::dsp::Engine& dspEngine() const noexcept { return engine; }
+    cw::dsp::Engine& dspEngineForTest() noexcept { return engine; }   // offline verification renderer only
     cw::dsp::Params currentParams() const;
     // on-screen keyboard / tests: queued notes, played on the audio thread at the next block
     void queueNote (int note, float vel) { uiMidi.push (note, vel); }
