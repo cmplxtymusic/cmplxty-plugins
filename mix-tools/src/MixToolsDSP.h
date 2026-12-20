@@ -106,6 +106,7 @@ public:
     {
         dl.fill (0.0f); dr.fill (0.0f); da.fill (0.0f); w = 0; g = 1.0f; hold = 0; runMax = 0.0f; runMaxAge = 0;
         for (auto& h : gh) h.fill (0.0f);
+        gw = 0;
         recent = 0.0f;
     }
     // on = limiter on/off crossfade amount (0..1)
@@ -114,15 +115,16 @@ public:
         for (int c = 0; c < 2; ++c)
         {
             auto& t = gh[(size_t) c];
-            std::memmove (t.data(), t.data() + 1, sizeof (float) * (kTpTaps - 1));
-            t[(size_t) kTpTaps - 1] = c == 0 ? l : r;
+            const float v = c == 0 ? l : r;
+            t[(size_t) gw] = v; t[(size_t) (gw + kTpTaps)] = v;
         }
+        gw = gw + 1 == kTpTaps ? 0 : gw + 1;
         // 4x detection: phases 1/4, 1/2, 3/4 of the 12-tap polyphase interpolator plus the sample peak (counted below).
         // 4x under-reads the true peak by at most ~0.1 dB near fs/4, well inside the guard's 0.3 dB ceiling margin.
         float det = 0.0f;
         for (int c = 0; c < 2; ++c)
         {
-            const float* x = gh[(size_t) c].data();
+            const float* x = gh[(size_t) c].data() + gw;
             for (int ph = 2; ph < kTpOs; ph += 2)
             {
                 float acc = 0.0f;
@@ -158,7 +160,7 @@ private:
     int la = 48, w = 0, holdLen = 960, hold = 0; float recent = 0.0f;
     float g = 1.0f, relC = 0.9998f, runMax = 0.0f; int runMaxAge = 0;
     std::array<float, 512> dl {}, dr {}, da {};
-    std::array<std::array<float, kTpTaps>, 2> gh {};
+    std::array<std::array<float, 2 * kTpTaps>, 2> gh {}; int gw = 0;
 };
 
 
@@ -180,6 +182,9 @@ public:
         D = L;
         for (auto& d : delay) d.assign ((size_t) D, 0.0f);
         ring.assign ((size_t) L, 1.0f); boxBuf.assign ((size_t) L, 1.0f);
+        ringCap = 1; while (ringCap < L + 1) ringCap <<= 1;
+        ringMask = ringCap - 1;
+        minV.assign ((size_t) ringCap, 1.0f); minT.assign ((size_t) ringCap, 0); minHead = minTail = 0; minClock = 0;
         guard.prepare (sr);
         reset();
     }
@@ -187,9 +192,11 @@ public:
     {
         for (auto& d : delay) std::fill (d.begin(), d.end(), 0.0f);
         std::fill (ring.begin(), ring.end(), 1.0f); std::fill (boxBuf.begin(), boxBuf.end(), 1.0f);
+        minHead = minTail = 0; minClock = 0;
         dw = 0; rw = 0; bw = 0; boxSum = (double) L; rel = 1.0f;
         for (auto& t : tp) t.fill (0.0f);
-        hp1 = hp2 = {};
+        tpW = 0;
+        hp1 = hp2 = {}; bqFc = -1.0;
         mbSmC = co (10.0);
         widthSm = p.width; wOnMix = p.wOn ? 1.0f : 0.0f; tOnMix = p.tOn ? 1.0f : 0.0f; lOnMix = p.lOn ? 1.0f : 0.0f;
         ceilSm = dbToGain (p.ceilingDb - kTpMarginDb); orderMix = p.order == Order::widenFirst ? 0.0f : 1.0f; orderFrom = orderTo = orderMix;
@@ -248,7 +255,7 @@ public:
             widthSm = widthT + (widthSm - widthT) * pSm;
             ceilSm = ceilT + (ceilSm - ceilT) * pSm;
             mbHzSm = mbHzT + (mbHzSm - mbHzT) * pSm;
-            bq = butterHP (std::min ((double) mbHzSm, sr * 0.45), sr);
+            { const double fc = std::min ((double) mbHzSm, sr * 0.45); if (fc != bqFc) { bq = butterHP (fc, sr); bqFc = fc; } }
             wOnMix = ramp (wOnMix, wOnT, fadeStep); tOnMix = ramp (tOnMix, tOnT, fadeStep); lOnMix = ramp (lOnMix, lOnT, fadeStep);
             if (orderT != orderTo) orderTo = orderT;
             orderMix = ramp (orderMix, orderTo, fadeStep);
@@ -267,22 +274,36 @@ public:
             const float drv = 1.0f + (driveSm - 1.0f) * lW;
             a *= drv; b *= drv;
             const float ceil = ceilSm;
-            for (int c = 0; c < 2; ++c) { auto& t = tp[(size_t) c]; std::memmove (t.data(), t.data() + 1, sizeof (float) * (kTpTaps - 1)); t[kTpTaps - 1] = c == 0 ? a : b; }
+            tp[0][(size_t) tpW] = tp[0][(size_t) (tpW + kTpTaps)] = a; tp[1][(size_t) tpW] = tp[1][(size_t) (tpW + kTpTaps)] = b;
+            tpW = tpW + 1 == kTpTaps ? 0 : tpW + 1;
             float g = 1.0f;
             {
-                const float pk = std::max (std::max (tpd.peak (tp[0].data()), tpd.peak (tp[1].data())),
-                                           std::max (std::fabs (tp[0][kTpTaps - 1 - kTpDelay]), std::fabs (tp[1][kTpTaps - 1 - kTpDelay])));
+                const float* w0 = tp[0].data() + tpW; const float* w1 = tp[1].data() + tpW;
+                const float pk = std::max (std::max (tpd.peak (w0), tpd.peak (w1)),
+                                           std::max (std::fabs (w0[kTpTaps - 1 - kTpDelay]), std::fabs (w1[kTpTaps - 1 - kTpDelay])));
                 const float gLim = pk > ceil ? ceil / pk : 1.0f;
                 g = 1.0f + (gLim - 1.0f) * lW;   // limiter off: gain 1 (after the 10 ms crossfade)
             }
             ring[(size_t) rw] = g; rw = (rw + 1) % L;
-            float m = 1.0f; for (float v : ring) m = std::min (m, v);
+            // sliding minimum of the L most recent gains with a monotonic queue: exactly the same value as scanning the ring
+            // (ties drop the older entry, whose value is equal, so the result is bit-identical)
+            {
+                while (minTail != minHead)
+                {
+                    const int back = (minTail - 1) & ringMask;
+                    if (minV[(size_t) back] >= g) minTail = back; else break;
+                }
+                minV[(size_t) minTail] = g; minT[(size_t) minTail] = minClock; minTail = (minTail + 1) & ringMask;
+                while (minT[(size_t) minHead] <= minClock - L) minHead = (minHead + 1) & ringMask;
+                ++minClock;
+            }
+            const float m = minV[(size_t) minHead];
             rel = m < rel ? m : m + (rel - m) * relC;
             boxSum += (double) rel - (double) boxBuf[(size_t) bw]; boxBuf[(size_t) bw] = rel; bw = (bw + 1) % L;
             const float A = std::min (1.0f, (float) (boxSum / (double) L));
             // delay line: the signal sample kTpDelay back from the newest tp value, delayed by L - 1 more
             auto push = [&] (std::vector<float>& d, float x) { d[(size_t) dw] = x; return d[(size_t) ((dw + 1) % D)]; };
-            const float da = push (delay[0], tp[0][kTpTaps - 1 - kTpDelay]), db = push (delay[1], tp[1][kTpTaps - 1 - kTpDelay]);
+            const float da = push (delay[0], tp[0][(size_t) (tpW + kTpTaps - 1 - kTpDelay)]), db = push (delay[1], tp[1][(size_t) (tpW + kTpTaps - 1 - kTpDelay)]);
             dw = (dw + 1) % D;
             float ya = da * A, yb = db * A;
             if (lOnMix > 0.0f) { ya = std::clamp (ya, -ceil, ceil); yb = std::clamp (yb, -ceil, ceil); }
@@ -376,8 +397,9 @@ private:
         float gDb = 0;
         if (fastE > 1e-5f)
         {
-            const float att = std::clamp (gainToDb (fastE) - gainToDb (std::max (slowE, 1e-6f)), 0.0f, 24.0f);   // > 0 during an onset
-            const float sus = std::clamp (gainToDb (std::max (susE, 1e-6f)) - gainToDb (fastE), 0.0f, 24.0f);  // > 0 in a decaying tail
+            const float fastDb = gainToDb (fastE);   // same value used twice below
+            const float att = std::clamp (fastDb - gainToDb (std::max (slowE, 1e-6f)), 0.0f, 24.0f);   // > 0 during an onset
+            const float sus = std::clamp (gainToDb (std::max (susE, 1e-6f)) - fastDb, 0.0f, 24.0f);  // > 0 in a decaying tail
             gDb = std::clamp ((p.attack > 0 ? 1.5f : 2.5f) * p.attack * att + (p.sustain > 0 ? 1.0f : 1.5f) * p.sustain * sus, -30.0f, 12.0f);
         }
         const float tgt = dbToGain (gDb);
@@ -388,11 +410,12 @@ private:
     }
 
     Params p;
-    double sr = 48000.0; int nch = 2, L = 72, D = 75;
+    double sr = 48000.0; int nch = 2, L = 72, D = 75; double bqFc = -1.0;
     std::array<std::vector<float>, 2> delay;
     std::vector<float> ring, boxBuf;
     int dw = 0, rw = 0, bw = 0; double boxSum = 72; float rel = 1.0f;
-    std::array<std::array<float, kTpTaps>, 2> tp {};
+    std::vector<float> minV; std::vector<long long> minT; int minHead = 0, minTail = 0, ringCap = 128, ringMask = 127; long long minClock = 0;
+    std::array<std::array<float, 2 * kTpTaps>, 2> tp {}; int tpW = 0;
     TruePeak tpd;
     HP hp1, hp2;
     float fastK[2] {}, slowK[2] {}, susK[2] {}, tgK[2] { 1.0f, 1.0f }, gainSm = 1.0f, driveSm = 1.0f, grMin = 1.0f, tAcc = 0, outPk = 0;
