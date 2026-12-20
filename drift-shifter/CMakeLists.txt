@@ -1,5 +1,7 @@
 cmake_minimum_required(VERSION 3.22)
 project(Drift VERSION 1.2.0 LANGUAGES C CXX)
+# Windows minwindef.h defines min/max macros that break std::min / std::max.
+add_compile_definitions(NOMINMAX)
 # Linux builds are for the tests only; the box sysroot has no libxi headers
 if(UNIX AND NOT APPLE)
     add_compile_definitions(JUCE_USE_XINPUT=0)
