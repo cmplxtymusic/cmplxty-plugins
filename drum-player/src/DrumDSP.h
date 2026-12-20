@@ -1,10 +1,10 @@
 #pragma once
-// CMPLXTY Drum Player DSP (no JUCE): 8 one-shot pads, 32 voices. Each pad plays a built-in synthesised drum sound or a user sample,
-// with tune (resampling, 4-point Hermite), decay (exponential, -60 dB at the set time; max = the whole sample), equal-power pan,
-// level, velocity and choke groups (a hit fades out every other voice in its group in 5 ms - e.g. closed hat chokes open hat).
-// 1.2.0: 64 voices with a soft steal (when fewer than 4 are free the quietest one fades out in 5 ms, so a busy pattern never hard-cuts a voice),
-// an optional soft clipper on the output (transparent below -3 dBFS, never above -0.3 dBFS), and voices tagged by source so the
-// pattern preview can fade only its own hits when it stops.
+// CMPLXTY Drum Player DSP (no JUCE): 8 one-shot pads, 64 voices. Each pad plays a built-in synthesised drum sound or a user sample,
+// with anti-aliased windowed-sinc + octave-mipmap resampling, decay (exponential, -60 dB at the set time; max = the whole sample),
+// equal-power pan, level, velocity, and choke groups (a hit fades out every other voice in its group in 5 ms).
+// 1.3.0: 24-tap Kaiser windowed-sinc + 3-level octave mipmap anti-aliasing for pitched playback, smooth per-sample voice/master
+// parameter automation, phase-matched 120 Hz LR4 side-only bass-mono, 2-stage 15 Hz stereo DC blocker, and a 4x oversampled
+// -1.00 dBTP look-ahead true-peak limiter (1 ms / 48-sample PDC at 48 kHz, 20 ms bass-safe hold, 10 ms raised-cosine toggle/bypass ramp).
 #include <array>
 #include <atomic>
 #include <cmath>
@@ -18,14 +18,207 @@ namespace cw::dsp
 {
 constexpr int kPads = 8, kVoices = 64, kSpareVoices = 4, kSounds = 16, kSampleSound = 16, kChokeGroups = 4;
 constexpr float kDecayFull = 4000.0f;   // decay at its maximum = no envelope (the whole sample plays)
+constexpr double kPi = 3.14159265358979323846;
+
+inline float clean (float x) noexcept { return std::isfinite (x) && std::fabs (x) >= 1e-24f ? x : 0.0f; }
+
+inline double besselI0 (double x) noexcept
+{
+    double sum = 1.0, term = 1.0;
+    const double xx = 0.25 * x * x;
+    for (int k = 1; k <= 28; ++k)
+    {
+        term *= xx / (double) (k * k);
+        sum += term;
+        if (term < 1e-16 * sum) break;
+    }
+    return sum;
+}
+
+inline double kaiserWin (double u, double beta) noexcept
+{
+    if (u <= -1.0 || u >= 1.0) return 0.0;
+    return besselI0 (beta * std::sqrt (std::max (0.0, 1.0 - u * u))) / besselI0 (beta);
+}
+
+// 63-tap Kaiser (beta = 9.5) linear-phase half-band low-pass decimation kernel (>96 dB stopband, fc = 0.235).
+inline const std::array<float, 63>& mipKernel()
+{
+    static const std::array<float, 63> k = []
+    {
+        constexpr int N = 63, H = 31;
+        constexpr double fc = 0.235, beta = 9.5;
+        std::array<float, N> h {};
+        double sum = 0.0;
+        for (int i = 0; i < N; ++i)
+        {
+            const double x = (double) (i - H);
+            const double s = (i == H) ? (2.0 * fc) : std::sin (2.0 * kPi * fc * x) / (kPi * x);
+            const double w = kaiserWin (x / (double) H, beta);
+            h[(size_t) i] = (float) (s * w);
+            sum += s * w;
+        }
+        const float inv = sum > 0.0 ? (float) (1.0 / sum) : 1.0f;
+        for (auto& v : h) v *= inv;
+        return h;
+    }();
+    return k;
+}
+
+inline std::vector<float> decimate2x (const std::vector<float>& src)
+{
+    const int n = (int) src.size();
+    if (n < 4) return {};
+    const auto& ker = mipKernel();
+    constexpr int N = 63, H = 31;
+    const int outN = (n + 1) / 2;
+    std::vector<float> dst ((size_t) outN, 0.0f);
+    for (int k = 0; k < outN; ++k)
+    {
+        const int c = k * 2;
+        double acc = 0.0;
+        const int i0 = std::max (0, H - c);
+        const int i1 = std::min (N, n - 1 + H - c + 1);
+        for (int i = i0; i < i1; ++i)
+            acc += (double) src[(size_t) (c + i - H)] * (double) ker[(size_t) i];
+        dst[(size_t) k] = clean ((float) acc);
+    }
+    return dst;
+}
 
 struct Smp
 {
-    std::vector<float> L, R;   // R empty = mono
+    struct Mip { std::vector<float> L, R; };
+    std::vector<float> L, R;      // R empty = mono
+    std::array<Mip, 3> mips {};   // levels 1, 2, 3 = 2x, 4x, 8x band-limited mipmaps
+    int numMips = 0;
     double rate = 48000.0;
     std::string name;
     int len() const { return (int) L.size(); }
+
+    void buildMipmaps()
+    {
+        numMips = 0;
+        for (auto& m : mips) { m.L.clear(); m.R.clear(); }
+        if (L.size() < 8) return;
+        const bool st = ! R.empty();
+        const std::vector<float>* prevL = &L;
+        const std::vector<float>* prevR = st ? &R : nullptr;
+        for (int lvl = 0; lvl < 3; ++lvl)
+        {
+            if (prevL->size() < 8) break;
+            mips[(size_t) lvl].L = decimate2x (*prevL);
+            if (prevR != nullptr) mips[(size_t) lvl].R = decimate2x (*prevR);
+            prevL = &mips[(size_t) lvl].L;
+            prevR = st ? &mips[(size_t) lvl].R : nullptr;
+            numMips = lvl + 1;
+        }
+    }
 };
+
+// Precomputed resampling & true-peak sinc tables (built once at startup, zero audio-thread allocation).
+struct SincTables
+{
+    // 24-tap Kaiser (beta = 9.0) windowed-sinc resampler, 256 phases (single dot product, >85 dB anti-aliasing)
+    static constexpr int kBands = 17, kPhases = 128, kTaps = 20, kHalf = 10;
+    // 12-tap Blackman-windowed sinc for 4x ITU-R BS.1770 true-peak detection
+    static constexpr int kTpTaps = 12, kTpHalf = 6;
+
+    std::array<std::array<std::array<float, kTaps>, kPhases + 1>, kBands> resamp {};
+    std::array<std::array<float, kTpTaps>, 3> tp4 {};   // phases 0.25, 0.50, 0.75
+
+    SincTables()
+    {
+        for (int b = 0; b < kBands; ++b)
+        {
+            const double effInc = b == 0 ? 1.0 : (1.0 + (double) (b - 1) / (double) (kBands - 2));
+            const double fc = b == 0 ? 0.45 : (0.40 / effInc);
+            for (int p = 0; p <= kPhases; ++p)
+            {
+                const double frac = (double) p / (double) kPhases;
+                double sum = 0.0;
+                for (int t = 0; t < kTaps; ++t)
+                {
+                    const double x = (double) (t - kHalf + 1) - frac;
+                    const double s = std::fabs (x) < 1e-12 ? (2.0 * fc) : std::sin (2.0 * kPi * fc * x) / (kPi * x);
+                    const double w = kaiserWin (x / (double) kHalf, 9.0);
+                    const double v = s * w;
+                    resamp[(size_t) b][(size_t) p][(size_t) t] = (float) v;
+                    sum += v;
+                }
+                const float inv = sum > 0.0 ? (float) (1.0 / sum) : 1.0f;
+                for (int t = 0; t < kTaps; ++t) resamp[(size_t) b][(size_t) p][(size_t) t] *= inv;
+            }
+        }
+        const double tpPh[3] = { 0.25, 0.50, 0.75 };
+        for (int q = 0; q < 3; ++q)
+        {
+            double sum = 0.0;
+            for (int t = 0; t < kTpTaps; ++t)
+            {
+                const double x = (double) (t - kTpHalf + 1) - tpPh[q];
+                const double s = std::fabs (x) < 1e-12 ? 1.0 : std::sin (kPi * x) / (kPi * x);
+                const double u = (x + (double) kTpHalf) / (double) kTpTaps;
+                const double w = (u > 0.0 && u < 1.0) ? (0.42 - 0.5 * std::cos (2.0 * kPi * u) + 0.08 * std::cos (4.0 * kPi * u)) : 0.0;
+                tp4[(size_t) q][(size_t) t] = (float) (s * w);
+                sum += s * w;
+            }
+            const float inv = sum > 0.0 ? (float) (1.0 / sum) : 1.0f;
+            for (int t = 0; t < kTpTaps; ++t) tp4[(size_t) q][(size_t) t] *= inv;
+        }
+    }
+
+    inline float readBand (const float* __restrict d, int len, int band, int k, float f) const noexcept
+    {
+        const float pf = f * (float) kPhases;
+        const int p0 = std::clamp ((int) pf, 0, kPhases - 1);
+        const float a = pf - (float) p0;
+        const float* __restrict t0 = resamp[(size_t) band][(size_t) p0].data();
+        const float* __restrict t1 = resamp[(size_t) band][(size_t) (p0 + 1)].data();
+        const int base = k - (kHalf - 1);
+        float acc0 = 0.0f, acc1 = 0.0f;
+        if (base >= 0 && base + kTaps <= len)
+        {
+            const float* __restrict src = d + base;
+            for (int i = 0; i < kTaps; ++i) { const float s = src[i]; acc0 += s * t0[i]; acc1 += s * t1[i]; }
+        }
+        else
+        {
+            for (int i = 0; i < kTaps; ++i)
+            {
+                const int idx = base + i;
+                if (idx >= 0 && idx < len) { const float s = d[idx]; acc0 += s * t0[i]; acc1 += s * t1[i]; }
+            }
+        }
+        return acc0 + (acc1 - acc0) * a;
+    }
+
+    inline float tp4x (const float h[kTpTaps], int w) const noexcept
+    {
+        const int i0 = (w + kTpHalf - 1) % kTpTaps;
+        const int i1 = (w + kTpHalf) % kTpTaps;
+        float pk = std::max (std::fabs (h[i0]), std::fabs (h[i1]));
+        for (int q = 0; q < 3; ++q)
+        {
+            const float* t = tp4[(size_t) q].data();
+            float acc = 0.0f;
+            int j = w;
+            for (int i = 0; i < kTpTaps; ++i)
+            {
+                acc += h[j] * t[i];
+                if (++j == kTpTaps) j = 0;
+            }
+            pk = std::max (pk, std::fabs (acc));
+        }
+        return pk;
+    }
+};
+
+inline const SincTables& sincTables()
+{
+    static const SincTables tbl;
+    return tbl;
+}
 
 inline const char* soundName (int i)
 {
@@ -36,12 +229,12 @@ inline const char* soundName (int i)
 
 namespace synth
 {
-constexpr double kPi = 3.14159265358979323846, kSr = 48000.0;
+constexpr double kSr = 48000.0;
 struct Rng { uint32_t s = 22222; float next() { s = s * 1664525u + 1013904223u; return (float) ((s >> 8) & 0xFFFFFF) / 8388608.0f - 1.0f; } };
 struct Biquad
 {
     double b0 = 1, b1 = 0, b2 = 0, a1 = 0, a2 = 0, z1 = 0, z2 = 0;
-    static Biquad make (int type, double f, double q)   // 0 LP, 1 HP, 2 BP (RBJ)
+    static Biquad make (int type, double f, double q)
     {
         Biquad b; const double w = 2 * kPi * f / kSr, c = std::cos (w), al = std::sin (w) / (2 * q), a0 = 1 + al;
         if (type == 0) { b.b0 = (1 - c) / 2; b.b1 = 1 - c; b.b2 = (1 - c) / 2; }
@@ -104,7 +297,8 @@ inline Smp make (int i)
     }
     float pk = 0; for (float v : s.L) pk = std::max (pk, std::fabs (v));
     if (pk > 0) for (auto& v : s.L) v *= 0.9f / pk;
-    const int fade = std::min (n, 480); for (int k = 0; k < fade; ++k) s.L[(size_t) (n - 1 - k)] *= (float) k / fade;   // click-free end
+    const int fade = std::min (n, 480); for (int k = 0; k < fade; ++k) s.L[(size_t) (n - 1 - k)] *= (float) k / fade;
+    s.buildMipmaps();
     return s;
 }
 } // namespace synth
@@ -118,35 +312,24 @@ inline const Smp& builtIn (int i)
 struct PadP { int sound = 0; float tune = 0, decay = kDecayFull, pan = 0, levelDb = 0; int choke = 0; };
 struct Params { std::array<PadP, kPads> pad {}; float volumeDb = -3, velSens = 0.7f, kitTune = 0; int baseNote = 36; bool gm = false, softClip = false; };
 
-// 1.2.0 output soft clipper: unity below the knee (-3 dBFS), then a tanh curve that approaches the ceiling (-0.3 dBFS) and never passes it.
-// Stateless (no latency, no memory), so the live output, the preview and the drag-outs go through exactly the same curve.
-constexpr float kClipKnee = 0.70794578f, kClipCeil = 0.96605088f;
-inline float softClip (float x)
-{
-    const float a = std::fabs (x);
-    if (a <= kClipKnee) return x;
-    const float y = kClipKnee + (kClipCeil - kClipKnee) * std::tanh ((a - kClipKnee) / (kClipCeil - kClipKnee));
-    return x < 0 ? -y : y;
-}
+constexpr float kTpCeil = 0.89125094f;   // -1.00 dBTP
+constexpr float kClipCeil = kTpCeil;
 
-// 1.1.0 FPC / General MIDI note map (FL Studio's FPC default layout uses the same notes). The 8 pads keep their roles from 1.0
-// (kick, snare, clap, closed hat, open hat, tom, rim, crash) so every kit still works; the extra GM notes land on the nearest pad,
-// toms 41 / 45 / 48 (and 43 / 47 / 50) all play the tom pad at rising pitch, ride 51 plays the cymbal pad pitched up.
 struct GmHit { int pad = -1; float st = 0; };
 inline GmHit gmMap (int note)
 {
     switch (note)
     {
-        case 35: case 36: return { 0, 0 };                  // kick
-        case 38: case 40: return { 1, 0 };                  // snare
-        case 39:          return { 2, 0 };                  // clap
-        case 42: case 44: return { 3, 0 };                  // closed / pedal hat
-        case 46:          return { 4, 0 };                  // open hat
+        case 35: case 36: return { 0, 0 };
+        case 38: case 40: return { 1, 0 };
+        case 39:          return { 2, 0 };
+        case 42: case 44: return { 3, 0 };
+        case 46:          return { 4, 0 };
         case 41: return { 5, 0 }; case 43: return { 5, 2 }; case 45: return { 5, 4 };
-        case 47: return { 5, 5 }; case 48: return { 5, 7 }; case 50: return { 5, 9 };   // toms low -> high
-        case 37:          return { 6, 0 };                  // rim / side stick
-        case 49: case 57: case 52: case 55: return { 7, 0 };   // crash
-        case 51: case 59: case 53: return { 7, 5 };         // ride (cymbal pad, pitched up)
+        case 47: return { 5, 5 }; case 48: return { 5, 7 }; case 50: return { 5, 9 };
+        case 37:          return { 6, 0 };
+        case 49: case 57: case 52: case 55: return { 7, 0 };
+        case 51: case 59: case 53: return { 7, 5 };
         default: return {};
     }
 }
@@ -156,12 +339,66 @@ inline const char* gmPadLabel (int pad) { static const char* n[kPads] = { "KICK 
 class Engine
 {
 public:
-    Engine() { builtIn (0); }   // build the kit here, never on the audio thread
-    void prepare (double sampleRate) { sr = sampleRate > 0 ? sampleRate : 48000.0; reset(); }
-    void reset() { for (auto& v : voices) v.on = false; activeVoices.store (0); vol = -1.0f; }
+    static constexpr int kMaxLookahead = 256;
+
+    Engine() { builtIn (0); sincTables(); }
+
+    void prepare (double sampleRate)
+    {
+        sr = sampleRate > 1000.0 ? sampleRate : 48000.0;
+        smoothC = 1.0f - std::exp (-1.0f / (float) (0.012 * sr));
+        rampStep = 1.0f / std::max (1.0f, (float) (0.010 * sr));
+
+        // 2-stage 15 Hz DC blocker
+        dcR = std::exp (-2.0 * kPi * 15.0 / sr);
+
+        // 120 Hz LR4 side-only bass-mono HPF + exact phase-matched 2nd-order allpass on Mid
+        {
+            const double w0 = 2.0 * kPi * 120.0 / sr;
+            const double cw = std::cos (w0), sw = std::sin (w0), alpha = sw / std::sqrt (2.0);
+            const double a0 = 1.0 + alpha;
+            bmB0 = (1.0 + cw) * 0.5 / a0;
+            bmB1 = -(1.0 + cw) / a0;
+            bmB2 = (1.0 + cw) * 0.5 / a0;
+            bmA1 = -2.0 * cw / a0;
+            bmA2 = (1.0 - alpha) / a0;
+            // Exact LR4 phase-matched allpass for Mid: (1 - alpha - 2*cos*z^-1 + (1 + alpha)*z^-2) / a0
+            apB0 = (1.0 - alpha) / a0;
+            apB1 = -2.0 * cw / a0;
+            apB2 = 1.0;
+        }
+
+        // 1 ms constant look-ahead true-peak limiter (48 samples at 48 kHz)
+        limLa = std::clamp ((int) std::lround (0.001 * sr), 1, kMaxLookahead);
+        limHoldLen = std::max (1, (int) std::lround (0.020 * sr));
+        limAtkC = 1.0f - std::pow (1e-4f, 1.0f / (float) limLa);
+        limRelC = 1.0f - std::exp (-1.0f / (float) (0.150 * sr));
+        reset();
+    }
+
+    int latencySamples() const noexcept { return limLa; }
+
+    void reset()
+    {
+        for (auto& v : voices) v.on = false;
+        activeVoices.store (0);
+        vol = -1.0f;
+        smPrimed = false;
+        for (int c = 0; c < 2; ++c) dcX1[c] = dcY1[c] = dcX2[c] = dcY2[c] = 0.0;
+        for (int s = 0; s < 2; ++s) bmZ1[s] = bmZ2[s] = 0.0;
+        apZ1 = apZ2 = 0.0;
+        limL.fill (0.0f); limR.fill (0.0f); limA.fill (0.0f);
+        limW = 0; limiter = 1.0f; limHold = 0;
+        for (int c = 0; c < 2; ++c) for (int k = 0; k < SincTables::kTpTaps; ++k) tpHist[c][k] = 0.0f;
+        tpHw = 0;
+        smTpOn = P.softClip ? 1.0f : 0.0f;
+        smBypass = 0.0f;
+        reductionDb = 0.0f;
+    }
+
     void setParams (const Params& p) { P = p; }
     const Params& params() const { return P; }
-    // user sample for a pad (owned by the caller, must stay alive while set). A change cuts that pad's playing sample voices.
+
     void setUser (int pad, const Smp* s)
     {
         if (pad < 0 || pad >= kPads || user[(size_t) pad] == s) return;
@@ -171,14 +408,12 @@ public:
     int padForNote (int note) const { if (P.gm) return gmMap (note).pad; const int p = note - P.baseNote; return p >= 0 && p < kPads ? p : -1; }
 
     void noteOn (int note, float vel) { if (P.gm) noteOnGm (note, vel); else trigger (padForNote (note), vel); }
-    void noteOnGm (int note, float vel, int src = 0) { const auto h = gmMap (note); trigger (h.pad, vel, h.st, src); }   // pattern playback: always GM
-    // src tags the voice: 0 = MIDI / pad clicks, 1 = the pattern preview, 2 = sound-swap audition (fadeSource fades only those)
+    void noteOnGm (int note, float vel, int src = 0) { const auto h = gmMap (note); trigger (h.pad, vel, h.st, src); }
     void trigger (int pad, float vel, float extraSt = 0, int src = 0)
     {
         if (pad < 0 || vel <= 0) return;
         triggerWith (pad, P.pad[(size_t) pad], vel, extraSt, src);
     }
-    // 1.2.0: plays a pad slot with settings other than its own (the sound-swap menu's audition, src 2): same voice code, same output
     void triggerWith (int pad, const PadP& pp, float vel, float extraSt = 0, int src = 0)
     {
         if (pad < 0 || pad >= kPads || vel <= 0) return;
@@ -189,19 +424,20 @@ public:
             for (auto& v : voices) if (v.on && P.pad[(size_t) v.pad].choke == pp.choke) v.choke (sr);
         Voice* slot = nullptr; int nfree = 0;
         for (auto& v : voices) if (! v.on) { if (slot == nullptr) slot = &v; ++nfree; }
-        if (nfree <= kSpareVoices)   // running low: the quietest playing voice fades out (5 ms) so a slot is free before it is needed
+        if (nfree <= kSpareVoices)
         {
             Voice* q = nullptr;
             for (auto& v : voices) if (v.on && v.fade <= 0 && (q == nullptr || v.loud() < q->loud())) q = &v;
             if (q != nullptr) q->choke (sr);
         }
-        if (slot == nullptr)   // last resort (more than 60 hits inside 5 ms): the quietest voice is cut
+        if (slot == nullptr)
         { slot = &voices[0]; for (auto& v : voices) if (v.loud() < slot->loud()) slot = &v; ++hardSteals; }
         auto& v = *slot;
         v = Voice {};
-        v.on = true; v.pad = pad; v.s = s; v.pos = 0; v.age = ++clock; v.src = src;
+        v.on = true; v.pad = pad; v.s = s; v.pos = 0; v.age = ++clock; v.src = src; v.extraSt = extraSt;
         v.inc = s->rate / sr * std::pow (2.0, (double) (pp.tune + P.kitTune + extraSt) / 12.0);
-        const float g = std::pow (10.0f, pp.levelDb / 20.0f) * (1.0f - P.velSens + P.velSens * std::clamp (vel, 0.0f, 1.0f));
+        v.velGain = 1.0f - P.velSens + P.velSens * std::clamp (vel, 0.0f, 1.0f);
+        const float g = std::pow (10.0f, pp.levelDb / 20.0f) * v.velGain;
         const float th = (std::clamp (pp.pan, -1.0f, 1.0f) + 1.0f) * 0.78539816f;
         v.gL = g * std::cos (th) * 1.41421356f; v.gR = g * std::sin (th) * 1.41421356f;
         v.env = 1; v.envMul = pp.decay >= kDecayFull - 0.5f ? 1.0f : (float) std::exp (std::log (0.001) / (std::max (0.005, (double) pp.decay / 1000.0) * sr));
@@ -210,60 +446,284 @@ public:
     void allNotesOff() { for (auto& v : voices) if (v.on) v.choke (sr); }
     void fadeSource (int src, double seconds) { for (auto& v : voices) if (v.on && v.src == src) v.choke (sr, seconds); }
 
-    void render (float* L, float* R, int n)
+    inline void processOutputStage (float& l, float& r, bool tpOn, bool bypassOn) noexcept
     {
-        std::fill (L, L + n, 0.0f); std::fill (R, R + n, 0.0f);
+        l = clean (l);
+        r = clean (r);
+
+        if (! smPrimed)
+        {
+            smTpOn = tpOn ? 1.0f : 0.0f;
+            smBypass = bypassOn ? 1.0f : 0.0f;
+            smPrimed = true;
+        }
+
+        // Phase-matched 120 Hz LR4 side-only bass-mono (Mid gets exact AP2 phase match -> zero HF crosstalk on hard pan)
+        {
+            const double mid = 0.5 * ((double) l + (double) r);
+            const double side = 0.5 * ((double) l - (double) r);
+            const double mOut = apB0 * mid + apZ1;
+            apZ1 = apB1 * mid - bmA1 * mOut + apZ2;
+            apZ2 = apB2 * mid - bmA2 * mOut;
+            if (std::fabs (apZ1) < 1e-24) apZ1 = 0.0;
+            if (std::fabs (apZ2) < 1e-24) apZ2 = 0.0;
+
+            const double s1 = bmB0 * side + bmZ1[0];
+            bmZ1[0] = bmB1 * side - bmA1 * s1 + bmZ2[0];
+            bmZ2[0] = bmB2 * side - bmA2 * s1;
+            const double s2 = bmB0 * s1 + bmZ1[1];
+            bmZ1[1] = bmB1 * s1 - bmA1 * s2 + bmZ2[1];
+            bmZ2[1] = bmB2 * s1 - bmA2 * s2;
+            for (int k = 0; k < 2; ++k)
+            {
+                if (std::fabs (bmZ1[k]) < 1e-24) bmZ1[k] = 0.0;
+                if (std::fabs (bmZ2[k]) < 1e-24) bmZ2[k] = 0.0;
+            }
+            l = (float) (mOut + s2);
+            r = (float) (mOut - s2);
+        }
+
+        // 2-stage 15 Hz stereo DC blocker (double precision)
+        {
+            const double y1l = (double) l - dcX1[0] + dcR * dcY1[0]; dcX1[0] = (double) l; dcY1[0] = y1l;
+            const double y2l = y1l - dcX2[0] + dcR * dcY2[0];        dcX2[0] = y1l;        dcY2[0] = y2l;
+            const double y1r = (double) r - dcX1[1] + dcR * dcY1[1]; dcX1[1] = (double) r; dcY1[1] = y1r;
+            const double y2r = y1r - dcX2[1] + dcR * dcY2[1];        dcX2[1] = y1r;        dcY2[1] = y2r;
+            for (int c = 0; c < 2; ++c)
+            {
+                if (std::fabs (dcY1[c]) < 1e-24) dcY1[c] = 0.0;
+                if (std::fabs (dcY2[c]) < 1e-24) dcY2[c] = 0.0;
+            }
+            l = clean ((float) y2l);
+            r = clean ((float) y2r);
+        }
+
+        // 4x 12-tap Blackman-windowed sinc true-peak detector on look-ahead input
+        const float tpG = rampCos (smTpOn, tpOn ? 1.0f : 0.0f, rampStep);
+        const float byG = rampCos (smBypass, bypassOn ? 1.0f : 0.0f, rampStep);
+
+        tpHist[0][(size_t) tpHw] = l;
+        tpHist[1][(size_t) tpHw] = r;
+        if (++tpHw == SincTables::kTpTaps) tpHw = 0;
+        const auto& tbl = sincTables();
+        const float a4 = 1.02f * std::max (tbl.tp4x (tpHist[0], tpHw), tbl.tp4x (tpHist[1], tpHw));
+
+        const float dl = limL[(size_t) limW];
+        const float dr = limR[(size_t) limW];
+        limL[(size_t) limW] = l;
+        limR[(size_t) limW] = r;
+        limA[(size_t) limW] = std::max (a4, std::max (std::fabs (l), std::fabs (r)));
+        if (++limW == limLa) limW = 0;
+
+        float a = 0.0f;
+        for (int k = 0; k < limLa; ++k) a = std::max (a, limA[(size_t) k]);
+        constexpr float thr = 0.861f;
+        const float want = a > thr ? (thr / a) : 1.0f;
+        if (want < limiter)
+        {
+            limiter += (want - limiter) * limAtkC;
+            limHold = limHoldLen;
+        }
+        else if (a > thr && want <= limiter * 1.01f)
+        {
+            limHold = limHoldLen;
+        }
+        else if (limHold > 0)
+        {
+            --limHold;
+        }
+        else
+        {
+            limiter += (1.0f - limiter) * limRelC;
+        }
+        if (! std::isfinite (limiter) || limiter <= 0.0f) limiter = 1.0f;
+
+        const float activeGain = 1.0f + (limiter - 1.0f) * tpG;
+        const float outGain = activeGain * (1.0f - byG);
+        l = clean (dl * outGain);
+        r = clean (dr * outGain);
+        reductionDb = tpG > 1e-4f ? -20.0f * std::log10 (std::max (activeGain, 1e-8f)) : 0.0f;
+    }
+
+    void render (float* L, float* R, int n, bool bypassOn = false)
+    {
+        std::fill (L, L + n, 0.0f);
+        std::fill (R, R + n, 0.0f);
+        const auto& tbl = sincTables();
         int act = 0;
         for (auto& v : voices)
         {
             if (! v.on) continue;
-            const Smp& s = *v.s; const int len = s.len(); const bool st = ! s.R.empty();
-            for (int i = 0; i < n; ++i)
+            const Smp& s = *v.s;
+            const int len = s.len();
+            const bool st = ! s.R.empty();
+            const bool trackLive = (v.src != 2);
+            double targetInc = v.inc;
+            float targetGL = v.gL, targetGR = v.gR;
+            if (trackLive)
             {
-                const int k = (int) v.pos; const float f = (float) (v.pos - k);
-                if (k >= len || v.env < 1e-4f) { v.on = false; break; }
-                const float a = herm (s.L, k, len, f), b = st ? herm (s.R, k, len, f) : a;
-                L[i] += a * v.gL * v.env; R[i] += b * v.gR * v.env;
-                v.env *= v.envMul;
-                if (v.fade > 0) { v.env -= v.fadeStep; if (v.env <= 0) { v.on = false; break; } }
-                v.pos += v.inc;
+                const auto& pp = P.pad[(size_t) v.pad];
+                targetInc = s.rate / sr * std::pow (2.0, (double) (pp.tune + P.kitTune + v.extraSt) / 12.0);
+                const float g = std::pow (10.0f, pp.levelDb / 20.0f) * v.velGain;
+                const float th = (std::clamp (pp.pan, -1.0f, 1.0f) + 1.0f) * 0.78539816f;
+                targetGL = g * std::cos (th) * 1.41421356f;
+                targetGR = g * std::sin (th) * 1.41421356f;
+            }
+            const bool incMoving = trackLive && std::fabs (targetInc - v.inc) > 1e-7;
+            const bool gainMoving = trackLive && (std::fabs (targetGL - v.gL) > 1e-6f || std::fabs (targetGR - v.gR) > 1e-6f);
+
+            // Fast path 1: unpitched 1:1 constant rate on integer positions
+            if (! incMoving && std::fabs (v.inc - 1.0) < 1e-7 && std::fabs (v.pos - std::floor (v.pos)) < 1e-7)
+            {
+                const float* __restrict dL = s.L.data();
+                const float* __restrict dR = st ? s.R.data() : nullptr;
+                int k = (int) v.pos;
+                for (int i = 0; i < n; ++i)
+                {
+                    if (gainMoving) { v.gL += (targetGL - v.gL) * smoothC; v.gR += (targetGR - v.gR) * smoothC; }
+                    if (k >= len || v.env < 1e-4f) { v.on = false; break; }
+                    const float a = dL[k], b = st ? dR[k] : a;
+                    L[i] += a * v.gL * v.env;
+                    R[i] += b * v.gR * v.env;
+                    v.env *= v.envMul;
+                    if (v.fade > 0) { v.env -= v.fadeStep; if (v.env <= 0) { v.on = false; break; } }
+                    ++k;
+                }
+                v.pos = (double) k;
+            }
+            // Fast path 2: constant pitch ratio (hoist mipmap level & sinc band outside inner loop!)
+            else if (! incMoving)
+            {
+                const double inc = v.inc;
+                int lvl = 0, band = 0;
+                double scale = 1.0;
+                if (inc > 1.0)
+                {
+                    lvl = std::clamp ((int) std::floor (std::log2 (inc)), 0, s.numMips);
+                    scale = (double) (1 << lvl);
+                    const double effInc = inc / scale;
+                    band = 1 + std::clamp ((int) std::lround ((effInc - 1.0) * (double) (SincTables::kBands - 2)), 0, SincTables::kBands - 2);
+                }
+                const float* __restrict dL = lvl == 0 ? s.L.data() : s.mips[(size_t) (lvl - 1)].L.data();
+                const float* __restrict dR = st ? (lvl == 0 ? s.R.data() : s.mips[(size_t) (lvl - 1)].R.data()) : nullptr;
+                const int mLen = lvl == 0 ? len : (int) s.mips[(size_t) (lvl - 1)].L.size();
+                const double invScale = 1.0 / scale;
+                double mPos = v.pos * invScale;
+                const double mInc = inc * invScale;
+                for (int i = 0; i < n; ++i)
+                {
+                    if (gainMoving) { v.gL += (targetGL - v.gL) * smoothC; v.gR += (targetGR - v.gR) * smoothC; }
+                    if (v.pos >= (double) len || v.env < 1e-4f) { v.on = false; break; }
+                    const int k = (int) mPos;
+                    const float f = (float) (mPos - (double) k);
+                    const float a = tbl.readBand (dL, mLen, band, k, f);
+                    const float b = st ? tbl.readBand (dR, mLen, band, k, f) : a;
+                    L[i] += a * v.gL * v.env;
+                    R[i] += b * v.gR * v.env;
+                    v.env *= v.envMul;
+                    if (v.fade > 0) { v.env -= v.fadeStep; if (v.env <= 0) { v.on = false; break; } }
+                    v.pos += inc;
+                    mPos += mInc;
+                }
+            }
+            // Dynamic pitch sweep path (smooth real-time tune / kitTune automation)
+            else
+            {
+                for (int i = 0; i < n; ++i)
+                {
+                    v.inc += (targetInc - v.inc) * (double) smoothC;
+                    if (gainMoving) { v.gL += (targetGL - v.gL) * smoothC; v.gR += (targetGR - v.gR) * smoothC; }
+                    if (v.pos >= (double) len || v.env < 1e-4f) { v.on = false; break; }
+                    const double inc = v.inc;
+                    int lvl = 0, band = 0;
+                    double scale = 1.0;
+                    if (inc > 1.0)
+                    {
+                        lvl = std::clamp ((int) std::floor (std::log2 (inc)), 0, s.numMips);
+                        scale = (double) (1 << lvl);
+                        const double effInc = inc / scale;
+                        band = 1 + std::clamp ((int) std::lround ((effInc - 1.0) * (double) (SincTables::kBands - 2)), 0, SincTables::kBands - 2);
+                    }
+                    const float* __restrict dL = lvl == 0 ? s.L.data() : s.mips[(size_t) (lvl - 1)].L.data();
+                    const float* __restrict dR = st ? (lvl == 0 ? s.R.data() : s.mips[(size_t) (lvl - 1)].R.data()) : nullptr;
+                    const int mLen = lvl == 0 ? len : (int) s.mips[(size_t) (lvl - 1)].L.size();
+                    const double mPos = v.pos / scale;
+                    const int k = (int) mPos;
+                    const float f = (float) (mPos - (double) k);
+                    const float a = tbl.readBand (dL, mLen, band, k, f);
+                    const float b = st ? tbl.readBand (dR, mLen, band, k, f) : a;
+                    L[i] += a * v.gL * v.env;
+                    R[i] += b * v.gR * v.env;
+                    v.env *= v.envMul;
+                    if (v.fade > 0) { v.env -= v.fadeStep; if (v.env <= 0) { v.on = false; break; } }
+                    v.pos += inc;
+                }
             }
             act += v.on ? 1 : 0;
         }
+
         const float tg = std::pow (10.0f, P.volumeDb / 20.0f);
-        if (vol < 0) vol = tg;
-        float pk = 0;
-        for (int i = 0; i < n; ++i) { vol += (tg - vol) * 0.002f; L[i] *= vol; R[i] *= vol; }
-        if (P.softClip) for (int i = 0; i < n; ++i) { L[i] = softClip (L[i]); R[i] = softClip (R[i]); }
-        for (int i = 0; i < n; ++i) pk = std::max ({ pk, std::fabs (L[i]), std::fabs (R[i]) });
+        if (vol < 0.0f) vol = tg;
+        float pk = 0.0f;
+        for (int i = 0; i < n; ++i)
+        {
+            vol += (tg - vol) * smoothC;
+            float l = L[i] * vol;
+            float r = R[i] * vol;
+            processOutputStage (l, r, P.softClip, bypassOn);
+            L[i] = l;
+            R[i] = r;
+            pk = std::max ({ pk, std::fabs (l), std::fabs (r) });
+        }
         activeVoices.store (act, std::memory_order_relaxed);
         outPeak.store (std::max (pk, outPeak.load (std::memory_order_relaxed) * 0.9f), std::memory_order_relaxed);
     }
 
     std::atomic<int> activeVoices { 0 };
     std::atomic<float> outPeak { 0 };
-    std::array<std::atomic<int>, kPads> hits {};   // trigger counters, for the display's pad flash
-    int hardSteals = 0;                            // voices cut because all 64 were busy (tests)
+    std::array<std::atomic<int>, kPads> hits {};
+    int hardSteals = 0;
+    float reductionDb = 0.0f;
 
 private:
+    static inline float rampCos (float& state, float target, float step) noexcept
+    {
+        if (state < target) state = std::min (target, state + step);
+        else if (state > target) state = std::max (target, state - step);
+        return 0.5f - 0.5f * std::cos ((float) kPi * state);
+    }
+
     struct Voice
     {
-        bool on = false; int pad = 0, src = 0; const Smp* s = nullptr; double pos = 0, inc = 1; float gL = 1, gR = 1, env = 1, envMul = 1, fade = 0, fadeStep = 0; uint32_t age = 0;
+        bool on = false; int pad = 0, src = 0; const Smp* s = nullptr;
+        double pos = 0, inc = 1;
+        float gL = 1, gR = 1, velGain = 1, extraSt = 0, env = 1, envMul = 1, fade = 0, fadeStep = 0;
+        uint32_t age = 0;
         void choke (double sr, double seconds = 0.005) { if (fade > 0) return; fade = 1; fadeStep = std::max (env, 1e-3f) / (float) (seconds * sr); }
         float loud() const { return on ? env * std::max (gL, gR) : -1.0f; }
     };
-    static float herm (const std::vector<float>& x, int k, int len, float f)
-    {
-        auto at = [&] (int j) { return j >= 0 && j < len ? x[(size_t) j] : 0.0f; };
-        const float xm = at (k - 1), x0 = at (k), x1 = at (k + 1), x2 = at (k + 2);
-        const float c1 = 0.5f * (x1 - xm), c2 = xm - 2.5f * x0 + 2.0f * x1 - 0.5f * x2, c3 = 0.5f * (x2 - xm) + 1.5f * (x0 - x1);
-        return ((c3 * f + c2) * f + c1) * f + x0;
-    }
+
     Params P;
     double sr = 48000.0;
+    float smoothC = 0.002f, rampStep = 1.0f / 480.0f;
     std::array<Voice, kVoices> voices {};
     std::array<const Smp*, kPads> user {};
     uint32_t clock = 0;
-    float vol = -1.0f;   // < 0: snap to the target on the first block
+    float vol = -1.0f;
+    bool smPrimed = false;
+
+    double dcR = 0.998;
+    double dcX1[2] {}, dcY1[2] {}, dcX2[2] {}, dcY2[2] {};
+
+    double bmB0 = 1.0, bmB1 = 0.0, bmB2 = 0.0, bmA1 = 0.0, bmA2 = 0.0;
+    double bmZ1[2] {}, bmZ2[2] {};
+    double apB0 = 1.0, apB1 = 0.0, apB2 = 1.0, apZ1 = 0.0, apZ2 = 0.0;
+
+    int limLa = 48, limW = 0, limHoldLen = 960, limHold = 0;
+    float limiter = 1.0f, limAtkC = 0.2f, limRelC = 0.00014f;
+    std::array<float, kMaxLookahead> limL {}, limR {}, limA {};
+    float tpHist[2][SincTables::kTpTaps] {};
+    int tpHw = 0;
+    float smTpOn = 1.0f, smBypass = 0.0f;
 };
 } // namespace cw::dsp

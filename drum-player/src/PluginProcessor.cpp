@@ -37,7 +37,7 @@ const cw::PDef kParams[] = {
     { "patPlay",  "Play With Host",  'b', 0, 1, 1, 1, 0.0f, "" },
     // 1.2.0
     { "bpm",      "Tempo",           'f', 0.0f, 250.0f, 0.1f, 1.0f, 0.0f, "BPM-host" },
-    { "softClip", "Soft Clip",       'b', 0, 1, 1, 1, 1.0f, "" },
+    { "softClip", "TP Limit -1 dBTP", 'b', 0, 1, 1, 1, 1.0f, "" },
     { "swing",    "Swing",           'f', 0.5f, 0.75f, 0.01f, 1.0f, 0.5f, "%" },
     { "fillDensity", "Fill Density", 'f', 0.1f, 1.0f, 0.01f, 1.0f, 1.0f, "%" },
     { "fillEnd",  "Fill Ending",     'c', 0, 3, 1, 1, 0.0f, "", "Crash|Ride|Open Hat|None" },
@@ -98,11 +98,25 @@ void DrumPlayerProcessor::prepareToPlay (double sr, int block)
     pvPart = -1; pvPos = 0; pvN = 0; pvKey = -1; pvState.store (-1);
     engine.setParams (currentParams());
     scratchR.assign ((size_t) juce::jmax (block, 4096), 0.0f);
-    setLatencySamples (0);
+    setLatencySamples (engine.latencySamples());
 }
 
 double DrumPlayerProcessor::getTailLengthSeconds() const { return 2.0; }
 
+
+void DrumPlayerProcessor::processBlockBypassed (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi)
+{
+    juce::ScopedNoDenormals noDenormals;
+    const int n = buffer.getNumSamples(), nch = buffer.getNumChannels();
+    midi.clear();
+    if (nch <= 0 || n <= 0) return;
+    if ((int) scratchR.size() < n) { buffer.clear(); return; }
+    engine.setParams (currentParams());
+    float* L = buffer.getWritePointer (0);
+    float* R = nch > 1 ? buffer.getWritePointer (1) : scratchR.data();
+    engine.render (L, R, n, true);
+    for (int ch = 2; ch < nch; ++ch) buffer.clear (ch, 0, n);
+}
 
 void DrumPlayerProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi)
 {
@@ -251,6 +265,7 @@ bool DrumPlayerProcessor::loadSample (int pad, const juce::File& file)
     s->L.assign (b.getReadPointer (0), b.getReadPointer (0) + len);
     if (ch > 1) s->R.assign (b.getReadPointer (1), b.getReadPointer (1) + len);
     for (auto* v : { &s->L, &s->R }) for (auto& x : *v) if (! std::isfinite (x)) x = 0;
+    s->buildMipmaps();
     setUser (pad, std::move (s), file.getFullPathName());
     if (auto* p = apvts.getParameter (kParams[pad * kPerPad].id)) { p->beginChangeGesture(); p->setValueNotifyingHost (p->convertTo0to1 ((float) cw::dsp::kSampleSound)); p->endChangeGesture(); }
     return true;
@@ -323,6 +338,7 @@ void DrumPlayerProcessor::readKit (const juce::XmlElement* x)
                         const short v = (short) ((unsigned char) d[o] | ((unsigned char) d[o + 1] << 8));   // writeShort is little-endian
                         (c == 0 ? s->L : s->R)[(size_t) k] = (float) v / 32767.0f;
                     }
+                s->buildMipmaps();
                 setUser (i, std::move (s), e->getStringAttribute ("path"));
             }
         }

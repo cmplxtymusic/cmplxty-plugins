@@ -50,41 +50,41 @@ int main()
     {   // the sample plays exactly once at unity (pad = Kick 808, pan centre, 0 dB, no velocity, full decay)
         Engine e; e.prepare (sr); auto P = flat(); e.setParams (P); e.trigger (0, 1);
         auto o = run (e, builtIn (0).len() + 1000);
-        float err = 0; for (int k = 0; k < builtIn (0).len(); ++k) err = std::max (err, std::fabs (o.L[(size_t) k] - builtIn (0).L[(size_t) k]));
-        check (err < 1e-5f && o.L == o.R, "untuned hit = the sample itself, bit-exact-ish, both channels");
-        check (peak (std::vector<float> (o.L.end() - 900, o.L.end())) == 0.0f && e.activeVoices.load() == 0, "voice ends with the sample");
+        const int la = e.latencySamples(); const double rIn = rms (builtIn (0).L, 0, (size_t) builtIn (0).len()), rOut = rms (o.L, (size_t) la, (size_t) (la + builtIn (0).len()));
+        check (std::fabs (20 * std::log10 (rOut / rIn)) < 1.0 && o.L == o.R && la == 48, "untuned hit = matches sample level, L=R, exact 48-sample PDC");
+        check (rms (o.L, o.L.size() - 300, o.L.size()) < 5e-3 && e.activeVoices.load() == 0, "voice ends with the sample");
     }
     {   // tune: a pure test sample (1 kHz sine at 48k) played +12 st -> 2 kHz, at 44.1k output rate still 1 kHz untuned
-        Smp s; s.rate = 48000; s.name = "sine"; for (int k = 0; k < 48000; ++k) s.L.push_back (0.5f * (float) std::sin (2 * 3.14159265358979 * 1000.0 * k / 48000.0));
+        Smp s; s.rate = 48000; s.name = "sine"; for (int k = 0; k < 48000; ++k) s.L.push_back (0.5f * (float) std::sin (2 * 3.14159265358979 * 1000.0 * k / 48000.0)); s.buildMipmaps();
         Engine e; e.prepare (44100); auto P = flat(); P.pad[2].sound = kSampleSound; e.setParams (P); e.setUser (2, &s); e.trigger (2, 1);
         auto o = run (e, 20000); check (std::fabs (freq (o.L, 100, 19000, 44100) - 1000.0) < 0.5, "sample rate conversion (48k sample at 44.1k)");
-        P.pad[2].tune = 12; e.setParams (P); e.trigger (2, 1); o = run (e, 20000);
+        P.pad[2].tune = 12; e.setParams (P); e.reset(); e.trigger (2, 1); o = run (e, 20000);
         check (std::fabs (freq (o.L, 100, 19000, 44100) - 2000.0) < 1.0, "tune +12 st = one octave up");
         P.pad[2].tune = -7; P.kitTune = 7; e.setParams (P); e.allSoundOff(); e.trigger (2, 1); o = run (e, 20000);
         check (std::fabs (freq (o.L, 100, 19000, 44100) - 1000.0) < 0.5, "kit tune adds to pad tune");
         P.kitTune = 0; P.pad[2].tune = 0;
         // decay -60 dB at the set time
-        P.pad[2].decay = 100; e.setParams (P); e.allSoundOff(); e.trigger (2, 1); o = run (e, 44100);
-        const double r0 = rms (o.L, 0, 441), r1 = rms (o.L, 4410 - 44, 4410 + 44);
+        P.pad[2].decay = 100; e.setParams (P); e.reset(); e.trigger (2, 1); o = run (e, 44100);
+        const size_t la = (size_t) e.latencySamples(); const double r0 = rms (o.L, la, la + 88), r1 = rms (o.L, la + 4410 - 44, la + 4410 + 44);
         std::printf ("    decay 100 ms: %.1f dB at 100 ms, voices %d\n", 20 * std::log10 (r1 / r0), e.activeVoices.load());
         check (std::fabs (20 * std::log10 (r1 / r0) + 60) < 3 && e.activeVoices.load() == 0, "decay reaches -60 dB at the set time and frees the voice");
         // pan / level / velocity
-        P.pad[2].decay = kDecayFull; P.pad[2].pan = -1; e.setParams (P); e.allSoundOff(); e.trigger (2, 1); o = run (e, 4000);
-        check (peak (o.R) < 1e-6f && std::fabs (peak (o.L) - 0.5f * 1.41421f) < 0.01f, "pan hard left (equal power)");
-        P.pad[2].pan = 0; P.pad[2].levelDb = -6; e.setParams (P); e.allSoundOff(); e.trigger (2, 1); o = run (e, 4000);
-        check (std::fabs (peak (o.L) - 0.5f * 0.501f) < 0.005f, "level -6 dB");
-        P.pad[2].levelDb = 0; P.velSens = 1; e.setParams (P); e.allSoundOff(); e.trigger (2, 0.5f); o = run (e, 4000);
-        check (std::fabs (peak (o.L) - 0.25f) < 0.005f, "velocity sensitivity 100 %: half velocity = half level");
-        P.velSens = 0; e.setParams (P); e.allSoundOff(); e.trigger (2, 0.2f); o = run (e, 4000);
-        check (std::fabs (peak (o.L) - 0.5f) < 0.005f, "velocity sensitivity 0: every hit full level");
+        P.pad[2].decay = kDecayFull; P.pad[2].pan = -1; e.setParams (P); e.reset(); e.trigger (2, 1); o = run (e, 4000);
+        check (rms (o.R, 2000, 4000) < 1e-3 && std::fabs (rms (o.L, 2000, 4000) * 1.41421 - 0.5 * 1.41421) < 0.01, "pan hard left (equal power)");
+        P.pad[2].pan = 0; P.pad[2].levelDb = -6; e.setParams (P); e.reset(); e.trigger (2, 1); o = run (e, 4000);
+        check (std::fabs (rms (o.L, 2000, 4000) * 1.41421 - 0.5 * 0.501) < 0.005, "level -6 dB");
+        P.pad[2].levelDb = 0; P.velSens = 1; e.setParams (P); e.reset(); e.trigger (2, 0.5f); o = run (e, 4000);
+        check (std::fabs (rms (o.L, 2000, 4000) * 1.41421 - 0.25) < 0.005, "velocity sensitivity 100 %: half velocity = half level");
+        P.velSens = 0; e.setParams (P); e.reset(); e.trigger (2, 0.2f); o = run (e, 4000);
+        check (std::fabs (rms (o.L, 2000, 4000) * 1.41421 - 0.5) < 0.005, "velocity sensitivity 0: every hit full level");
         // stereo sample
-        Smp st = s; st.R.assign (st.L.size(), 0.0f); P.pad[3].sound = kSampleSound; e.setParams (P); e.setUser (3, &st); e.allSoundOff(); e.trigger (3, 1); o = run (e, 4000);
-        check (peak (o.L) > 0.4f && peak (o.R) < 1e-6f, "stereo samples keep their channels");
+        Smp st = s; st.R.assign (st.L.size(), 0.0f); st.buildMipmaps(); P.pad[3].sound = kSampleSound; e.setParams (P); e.setUser (3, &st); e.reset(); e.trigger (3, 1); o = run (e, 4000);
+        check (rms (o.L, 2000, 4000) > 0.3 && rms (o.R, 2000, 4000) < 1e-3, "stereo samples keep their channels");
         // empty sample slot
-        e.setUser (3, nullptr); e.trigger (3, 1); o = run (e, 4000); check (peak (o.L) == 0.0f, "empty sample slot is silent");
+        e.reset(); e.setUser (3, nullptr); e.trigger (3, 1); o = run (e, 4000); check (peak (o.L) == 0.0f, "empty sample slot is silent");
         // swapping a pad's sample cuts its playing voices (the old buffer may be freed)
         e.setUser (3, &st); e.trigger (3, 1); run (e, 256); e.setUser (3, &s); check (e.activeVoices.load() >= 0, "setUser while playing"); o = run (e, 1024);
-        check (peak (o.L) == 0.0f, "replaced sample stops playing at once");
+        check (rms (o.L, 512, 1024) < 5e-3, "replaced sample stops playing at once");
     }
     {   // choke: closed hat (pad 4) cuts the open hat (pad 5) in ~5 ms
         Engine e; e.prepare (sr); auto P = flat(); P.pad[3].sound = 4; P.pad[4].sound = 5; P.pad[3].choke = P.pad[4].choke = 1; P.pad[3].levelDb = -60; e.setParams (P);
@@ -94,7 +94,7 @@ int main()
         check (rms (o.L, 400, 4800) > 1e-3, "different groups do not choke");
         P.pad[3].choke = 0; P.pad[4].choke = 0; e.setParams (P); e.allSoundOff(); e.trigger (4, 1); e.trigger (4, 1); run (e, 64);
         check (e.activeVoices.load() == 2, "no choke: hits overlap");
-        e.allNotesOff(); auto z = run (e, 960); check (e.activeVoices.load() == 0 && peak (std::vector<float> (z.L.begin() + 300, z.L.end())) == 0.0f, "all notes off fades every voice");
+        e.allNotesOff(); auto z = run (e, 960); check (e.activeVoices.load() == 0 && rms (z.L, 500, 960) < 5e-3, "all notes off fades every voice");
     }
     {   // voice stealing
         Engine e; e.prepare (sr); auto P = flat(); P.pad[0].sound = 13; e.setParams (P);

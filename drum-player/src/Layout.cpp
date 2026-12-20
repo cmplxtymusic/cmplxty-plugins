@@ -22,7 +22,7 @@ const PanelSpec& panelSpec()
             { "PAD 6", nullptr, { 554, 612, 530, 118 }, { { 'k', "p6Tune", "TUNE" }, { 'k', "p6Decay", "DECAY" }, { 'k', "p6Pan", "PAN" }, { 'k', "p6Level", "LEVEL" }, { 'c', "p6Sound", "SOUND" }, { 'c', "p6Choke", "CHOKE" } }, 130 },
             { "PAD 7", nullptr, { 16, 736, 530, 118 }, { { 'k', "p7Tune", "TUNE" }, { 'k', "p7Decay", "DECAY" }, { 'k', "p7Pan", "PAN" }, { 'k', "p7Level", "LEVEL" }, { 'c', "p7Sound", "SOUND" }, { 'c', "p7Choke", "CHOKE" } }, 130 },
             { "PAD 8", nullptr, { 554, 736, 530, 118 }, { { 'k', "p8Tune", "TUNE" }, { 'k', "p8Decay", "DECAY" }, { 'k', "p8Pan", "PAN" }, { 'k', "p8Level", "LEVEL" }, { 'c', "p8Sound", "SOUND" }, { 'c', "p8Choke", "CHOKE" } }, 130 },
-            { "MASTER", nullptr, { 16, 860, 1068, 118 }, { { 'k', "volume", "VOLUME" }, { 'k', "velSens", "VELOCITY" }, { 'k', "kitTune", "KIT TUNE" }, { 'c', "noteMap", "NOTE MAP" }, { 'c', "baseNote", "PAD 1 NOTE (CHROMATIC)" }, { 't', "softClip", "SOFT CLIP" } }, 330 },
+            { "MASTER", nullptr, { 16, 860, 1068, 118 }, { { 'k', "volume", "VOLUME" }, { 'k', "velSens", "VELOCITY" }, { 'k', "kitTune", "KIT TUNE" }, { 'c', "noteMap", "NOTE MAP" }, { 'c', "baseNote", "PAD 1 NOTE (CHROMATIC)" }, { 't', "softClip", "TP LIMIT -1 dBTP" } }, 360 },
             { "PATTERN", nullptr, { 16, 984, 530, 118 }, { { 'k', "swing", "SWING" }, { 'k', "fillSeed", "FILL VARIATION" }, { 'k', "fillDensity", "FILL DENSITY" }, { 'c', "pattern", "PATTERN" }, { 'c', "fillStyle", "FILL" } }, 200 },
             { "LOOP", nullptr, { 554, 984, 530, 118 }, { { 'k', "bpm", "TEMPO (HOST / BPM)" }, { 'c', "fillLen", "FILL LENGTH" }, { 'c', "dragLen", "LOOP LENGTH" }, { 'c', "fillEnd", "FILL ENDING" } }, 330 },
         },
@@ -163,7 +163,7 @@ public:
                 auto c = cellBounds (l, k).toFloat().reduced (1.0f);
                 const bool inLoop = k < loopSteps, inFill = k >= fillFrom && k < loopSteps;
                 juce::Colour bg = (k / 4) % 2 == 0 ? juce::Colour (0xff1e1e1e) : juce::Colour (0xff191919);
-                if (inFill) bg = bg.interpolatedWith (juce::Colour (0xff3a3020), 0.5f);
+                if (inFill) bg = bg.interpolatedWith (juce::Colour (0xff2e2e2e), 0.55f);
                 if (k == playStep) bg = bg.brighter (0.35f);
                 if (! inLoop) bg = bg.darker (0.5f);
                 g.setColour (bg); g.fillRect (c);
@@ -185,7 +185,7 @@ public:
         if (fillSteps > 0)
         {
             const int fx = cellBounds (0, fillFrom).getX();
-            g.setColour (juce::Colour (0xffd8b878)); g.drawText ("FILL REPLACES THESE ON THE LAST BAR", fx, ga.getY() - 13, cellBounds (0, loopSteps - 1).getRight() - fx, 12, juce::Justification::right);
+            g.setColour (juce::Colour (0xffd8d8d8)); g.drawText ("FILL REPLACES THESE ON THE LAST BAR", fx, ga.getY() - 13, cellBounds (0, loopSteps - 1).getRight() - fx, 12, juce::Justification::right);
         }
         g.setColour (cDim); g.setFont (uiFont (10.0f));
         g.drawText ("click: add / remove   drag up-down: velocity   right-click a step: accent / normal / ghost   right-click a lane name: swap its sound   click a lane name: listen",

@@ -750,8 +750,18 @@ void Panel::paint (juce::Graphics& g)
     g.setColour (juce::Colours::white.withAlpha (0.015f));
     for (int y = 0; y < getHeight(); y += 4) g.fillRect (0, y, getWidth(), 1);
     g.setColour (kPri);
-    g.setFont (uiFont (24.0f, true));
+    const auto titleFont = uiFont (24.0f, true);
+    g.setFont (titleFont);
     g.drawText (sp.title, 16, 7, 420, 32, juce::Justification::centredLeft);
+    // dynamic monochrome version badge
+    {
+        const int bx = 16 + (int) std::ceil (textWidth (titleFont, sp.title)) + 12;
+        const juce::Rectangle<float> br ((float) bx, 14.0f, 50.0f, 18.0f);
+        g.setColour (kPanel); g.fillRoundedRectangle (br, 4.0f);
+        g.setColour (kPri.withAlpha (0.45f)); g.drawRoundedRectangle (br, 4.0f, 1.0f);
+        g.setColour (kPri); g.setFont (uiFont (11.0f, true));
+        g.drawText (juce::String ("v") + CW_VERSION_STRING, br.toNearestInt(), juce::Justification::centred);
+    }
     g.setColour (kSec);
     g.fillRect (16, 42, 150, 2);
     g.setColour (kPri); g.fillRect (166, 42, 24, 2);
