@@ -128,7 +128,8 @@ struct Noise
 // Windowed-sinc half-band FIR for 2x oversampling (linear phase, odd length).
 struct HalfBand
 {
-    static constexpr int kTaps = 63;           // group delay (taps-1)/2 = 31 high-rate samples per filter
+    // 1.1.0: 65 taps so the 4x cascade (group delay 32 hi-rate samples per filter) has an INTEGER base-rate latency of 48 samples.
+    static constexpr int kTaps = 65;           // group delay (taps-1)/2 = 32 high-rate samples per filter
     float h[kTaps];
     HalfBand()
     {
@@ -164,5 +165,185 @@ struct Oversampler2x
     // upsample: returns two high-rate samples for one input
     inline void up (float x, float& o0, float& o1) { o0 = 2.0f * fir (upState, upPos, x); o1 = 2.0f * fir (upState, upPos, 0.0f); }
     inline float down (float a, float b) { const float r = fir (dnState, dnPos, a); fir (dnState, dnPos, b); return r; }
+};
+
+// 4x oversampler: two cascaded linear-phase half-band stages (1x <-> 2x <-> 4x).
+// Latency = 32*(1/2 + 1/4 + 1/4 + 1/2) = 48 base-rate samples (exact integer).
+struct Oversampler4x
+{
+    HalfBand hb;
+    struct Stage
+    {
+        float upState[HalfBand::kTaps] = {}, dnState[HalfBand::kTaps] = {};
+        int upPos = 0, dnPos = 0;
+        void reset() { std::memset (upState, 0, sizeof upState); std::memset (dnState, 0, sizeof dnState); upPos = dnPos = 0; }
+    };
+    Stage s1, s2;
+    static constexpr int latencyBaseSamples() { return 3 * (HalfBand::kTaps - 1) / 4; }   // 48
+    void reset() { s1.reset(); s2.reset(); }
+    inline float fir (const float* h, float* st, int& pos, float in)
+    {
+        st[pos] = in;
+        float acc = 0; int idx = pos;
+        for (int i = 0; i < HalfBand::kTaps; ++i) { acc += h[i] * st[idx]; if (--idx < 0) idx = HalfBand::kTaps - 1; }
+        if (++pos >= HalfBand::kTaps) pos = 0;
+        return acc;
+    }
+    inline void up2 (Stage& s, float x, float& o0, float& o1) { o0 = 2.0f * fir (hb.h, s.upState, s.upPos, x); o1 = 2.0f * fir (hb.h, s.upState, s.upPos, 0.0f); }
+    inline float down2 (Stage& s, float a, float b) { const float r = fir (hb.h, s.dnState, s.dnPos, a); fir (hb.h, s.dnState, s.dnPos, b); return r; }
+    // returns 4 high-rate samples for one input
+    inline void up (float x, float* o4)
+    {
+        float a, b;
+        up2 (s1, x, a, b);
+        up2 (s2, a, o4[0], o4[1]);
+        up2 (s2, b, o4[2], o4[3]);
+    }
+    inline float down (const float* i4)
+    {
+        const float a = down2 (s2, i4[0], i4[1]);
+        const float b = down2 (s2, i4[2], i4[3]);
+        return down2 (s1, a, b);
+    }
+};
+
+// 8x oversampler: three cascaded linear-phase half-band stages (1x <-> 2x <-> 4x <-> 8x).
+// Latency = 2 * 32 * (1/2 + 1/4 + 1/8) = 56 base-rate samples (exact integer).
+struct Oversampler8x
+{
+    HalfBand hb;
+    struct Stage
+    {
+        float upState[HalfBand::kTaps] = {}, dnState[HalfBand::kTaps] = {};
+        int upPos = 0, dnPos = 0;
+        void reset() { std::memset (upState, 0, sizeof upState); std::memset (dnState, 0, sizeof dnState); upPos = dnPos = 0; }
+    };
+    Stage s1, s2, s3;
+    static constexpr int latencyBaseSamples() { return 7 * (HalfBand::kTaps - 1) / 8; }   // 56
+    void reset() { s1.reset(); s2.reset(); s3.reset(); }
+    inline float fir (float* st, int& pos, float in)
+    {
+        st[pos] = in;
+        float acc = 0; int idx = pos;
+        for (int i = 0; i < HalfBand::kTaps; ++i) { acc += hb.h[i] * st[idx]; if (--idx < 0) idx = HalfBand::kTaps - 1; }
+        if (++pos >= HalfBand::kTaps) pos = 0;
+        return acc;
+    }
+    inline void up2 (Stage& s, float x, float& o0, float& o1) { o0 = 2.0f * fir (s.upState, s.upPos, x); o1 = 2.0f * fir (s.upState, s.upPos, 0.0f); }
+    inline float down2 (Stage& s, float a, float b) { const float r = fir (s.dnState, s.dnPos, a); fir (s.dnState, s.dnPos, b); return r; }
+    inline void up (float x, float* o8)
+    {
+        float a, b, c[4];
+        up2 (s1, x, a, b);
+        up2 (s2, a, c[0], c[1]);
+        up2 (s2, b, c[2], c[3]);
+        for (int i = 0; i < 4; ++i) up2 (s3, c[i], o8[2 * i], o8[2 * i + 1]);
+    }
+    inline float down (const float* i8)
+    {
+        float c[4];
+        for (int i = 0; i < 4; ++i) c[i] = down2 (s3, i8[2 * i], i8[2 * i + 1]);
+        const float a = down2 (s2, c[0], c[1]);
+        const float b = down2 (s2, c[2], c[3]);
+        return down2 (s1, a, b);
+    }
+};
+
+// 1.1.0 Nyquist guard: 8th-order elliptic low-pass (4 biquads; 0.1 dB passband ripple, 100 dB stopband, 20.5 kHz)
+// run in the 8x oversampled domain right after a waveshaper. Unlike a 4th-order Butterworth at 19-20 kHz (only ~8 dB
+// down at 24 kHz), it is flat to ~20 kHz and >= 28 dB down from 22 kHz, so shaped harmonics that would fold back into
+// the audio band are removed before decimation.
+// 1.1.0: linear-phase FIR Nyquist guard, 385 taps at the 8x rate (pass to 20 kHz, stop from 24.5 kHz at 48 kHz,
+// about -78 dB at 24.5 kHz and -81 dB at 25 kHz). Exact constant group delay of 192 samples at 8x = 24 base-rate samples.
+struct NyquistGuard
+{
+    static constexpr int kTaps = 385;
+    static constexpr int kDelay8x = (kTaps - 1) / 2;          // 192
+    static constexpr int latencyBaseSamples() { return kDelay8x / 8; }   // 24
+    static constexpr float h[kTaps] = {
+        6.3745035400e-05f, -5.7943586859e-06f, -1.0170333984e-05f, -1.6638762104e-05f, -2.4018232987e-05f, -3.0889085242e-05f,
+        -3.5754673979e-05f, -3.7263232734e-05f, -3.4423542213e-05f, -2.6817161293e-05f, -1.4723007536e-05f, 8.1358985144e-07f,
+        1.8061560486e-05f, 3.4760369140e-05f, 4.8419751804e-05f, 5.6652302058e-05f, 5.7571816710e-05f, 5.0122973282e-05f,
+        3.4366312873e-05f, 1.1581896104e-05f, -1.5750087755e-05f, -4.4203146221e-05f, -6.9771867530e-05f, -8.8423644861e-05f,
+        -9.6655397591e-05f, -9.2098412129e-05f, -7.3955530552e-05f, -4.3335508026e-05f, -3.2491389079e-06f, 4.1559204509e-05f,
+        8.5206567957e-05f, 1.2131529380e-04f, 1.4400509052e-04f, 1.4890931190e-04f, 1.3315371001e-04f, 9.7233381497e-05f,
+        4.4164440759e-05f, -2.0184752155e-05f, -8.7829747418e-05f, -1.4953409716e-04f, -1.9607673595e-04f, -2.1951482558e-04f,
+        -2.1447544714e-04f, -1.7910380244e-04f, -1.1567754796e-04f, -3.0605902947e-05f, 6.6085480207e-05f, 1.6189473366e-04f,
+        2.4336882321e-04f, 2.9794797630e-04f, 3.1578185546e-04f, 2.9136530509e-04f, 2.2464043906e-04f, 1.2147177081e-04f,
+        -6.7307502795e-06f, -1.4414763001e-04f, -2.7244738057e-04f, -3.7313296716e-04f, -4.3013886251e-04f, -4.3223192721e-04f,
+        -3.7497276390e-04f, -2.6180490069e-04f, -1.0421645274e-04f, 7.9324845487e-05f, 2.6535708543e-04f, 4.2839969694e-04f,
+        5.4439932470e-04f, 5.9391931665e-04f, 5.6549390931e-04f, 4.5754059302e-04f, 2.7937587450e-04f, 5.0632364530e-05f,
+        -2.0072266310e-04f, -4.4170893043e-04f, -6.3853602224e-04f, -7.6123279690e-04f, -7.8802338440e-04f, -7.0888995271e-04f,
+        -5.2771226556e-04f, -2.6265287076e-04f, 5.5431794119e-05f, 3.8641352785e-04f, 6.8583184072e-04f, 9.1072449083e-04f,
+        1.0256373617e-03f, 1.0079560035e-03f, 8.5182333536e-04f, 5.6997198683e-04f, 1.9313391927e-04f, -2.3308136479e-04f,
+        -6.5352675671e-04f, -1.0105061303e-03f, -1.2515154860e-03f, -1.3367551928e-03f, -1.2453050705e-03f, -9.7914296431e-04f,
+        -5.6417998844e-04f, -4.8182232512e-05f, 5.0451821780e-04f, 1.0208895430e-03f, 1.4285400950e-03f, 1.6657710301e-03f,
+        1.6905168457e-03f, 1.4872481124e-03f, 1.0705739409e-03f, 4.8497713606e-04f, -1.9957045623e-04f, -8.9568929135e-04f,
+        -1.5095206635e-03f, -1.9531217119e-03f, -2.1567680438e-03f, -2.0794342876e-03f, -1.7159720764e-03f, -1.0997846622e-03f,
+        -3.0042559318e-04f, 5.8386287520e-04f, 1.4379000510e-03f, 2.1442742082e-03f, 2.5991351548e-03f, 2.7270250920e-03f,
+        2.4926463942e-03f, 1.9078439144e-03f, 1.0325659279e-03f, -3.0625878434e-05f, -1.1481186793e-03f, -2.1716316732e-03f,
+        -2.9574846049e-03f, -3.3862458993e-03f, -3.3802355553e-03f, -2.9162536333e-03f, -2.0317462358e-03f, -8.2305013091e-04f,
+        5.6440380538e-04f, 1.9529385668e-03f, 3.1548723759e-03f, 3.9972231801e-03f, 4.3458497711e-03f, 4.1256719197e-03f,
+        3.3340903778e-03f, 2.0454100686e-03f, 4.0519777062e-04f, -1.3852402668e-03f, -3.0927133471e-03f, -4.4816302792e-03f,
+        -5.3454725339e-03f, -5.5361927021e-03f, -4.9874931684e-03f, -3.7285539943e-03f, -1.8858331877e-03f, 3.2797745319e-04f,
+        2.6371302532e-03f, 4.7357634948e-03f, 6.3268448762e-03f, 7.1623241233e-03f, 7.0792953731e-03f, 6.0271773816e-03f,
+        4.0817942832e-03f, 1.4437320371e-03f, -1.5798227238e-03f, -4.6084207462e-03f, -7.2334668329e-03f, -9.0701363337e-03f,
+        -9.8096952020e-03f, -9.2657025091e-03f, -7.4076470839e-03f, -4.3769372567e-03f, -4.8209660527e-04f, 3.8277892570e-03f,
+        8.0094282922e-03f, 1.1487185743e-02f, 1.3723872867e-02f, 1.4292472101e-02f, 1.2940182681e-02f, 9.6366102073e-03f,
+        4.5993172691e-03f, -1.7077358657e-03f, -8.6044355907e-03f, -1.5251745288e-02f, -2.0731061513e-02f, -2.4138047267e-02f,
+        -2.4681311005e-02f, -2.1775309780e-02f, -1.5117054434e-02f, -4.7375567791e-03f, 8.9785915116e-03f, 2.5308892846e-02f,
+        4.3243522093e-02f, 6.1566706383e-02f, 7.8961406773e-02f, 9.4127112352e-02f, 1.0589904904e-01f, 1.1335664718e-01f,
+        1.1591017710e-01f, 1.1335664718e-01f, 1.0589904904e-01f, 9.4127112352e-02f, 7.8961406773e-02f, 6.1566706383e-02f,
+        4.3243522093e-02f, 2.5308892846e-02f, 8.9785915116e-03f, -4.7375567791e-03f, -1.5117054434e-02f, -2.1775309780e-02f,
+        -2.4681311005e-02f, -2.4138047267e-02f, -2.0731061513e-02f, -1.5251745288e-02f, -8.6044355907e-03f, -1.7077358657e-03f,
+        4.5993172691e-03f, 9.6366102073e-03f, 1.2940182681e-02f, 1.4292472101e-02f, 1.3723872867e-02f, 1.1487185743e-02f,
+        8.0094282922e-03f, 3.8277892570e-03f, -4.8209660527e-04f, -4.3769372567e-03f, -7.4076470839e-03f, -9.2657025091e-03f,
+        -9.8096952020e-03f, -9.0701363337e-03f, -7.2334668329e-03f, -4.6084207462e-03f, -1.5798227238e-03f, 1.4437320371e-03f,
+        4.0817942832e-03f, 6.0271773816e-03f, 7.0792953731e-03f, 7.1623241233e-03f, 6.3268448762e-03f, 4.7357634948e-03f,
+        2.6371302532e-03f, 3.2797745319e-04f, -1.8858331877e-03f, -3.7285539943e-03f, -4.9874931684e-03f, -5.5361927021e-03f,
+        -5.3454725339e-03f, -4.4816302792e-03f, -3.0927133471e-03f, -1.3852402668e-03f, 4.0519777062e-04f, 2.0454100686e-03f,
+        3.3340903778e-03f, 4.1256719197e-03f, 4.3458497711e-03f, 3.9972231801e-03f, 3.1548723759e-03f, 1.9529385668e-03f,
+        5.6440380538e-04f, -8.2305013091e-04f, -2.0317462358e-03f, -2.9162536333e-03f, -3.3802355553e-03f, -3.3862458993e-03f,
+        -2.9574846049e-03f, -2.1716316732e-03f, -1.1481186793e-03f, -3.0625878434e-05f, 1.0325659279e-03f, 1.9078439144e-03f,
+        2.4926463942e-03f, 2.7270250920e-03f, 2.5991351548e-03f, 2.1442742082e-03f, 1.4379000510e-03f, 5.8386287520e-04f,
+        -3.0042559318e-04f, -1.0997846622e-03f, -1.7159720764e-03f, -2.0794342876e-03f, -2.1567680438e-03f, -1.9531217119e-03f,
+        -1.5095206635e-03f, -8.9568929135e-04f, -1.9957045623e-04f, 4.8497713606e-04f, 1.0705739409e-03f, 1.4872481124e-03f,
+        1.6905168457e-03f, 1.6657710301e-03f, 1.4285400950e-03f, 1.0208895430e-03f, 5.0451821780e-04f, -4.8182232512e-05f,
+        -5.6417998844e-04f, -9.7914296431e-04f, -1.2453050705e-03f, -1.3367551928e-03f, -1.2515154860e-03f, -1.0105061303e-03f,
+        -6.5352675671e-04f, -2.3308136479e-04f, 1.9313391927e-04f, 5.6997198683e-04f, 8.5182333536e-04f, 1.0079560035e-03f,
+        1.0256373617e-03f, 9.1072449083e-04f, 6.8583184072e-04f, 3.8641352785e-04f, 5.5431794119e-05f, -2.6265287076e-04f,
+        -5.2771226556e-04f, -7.0888995271e-04f, -7.8802338440e-04f, -7.6123279690e-04f, -6.3853602224e-04f, -4.4170893043e-04f,
+        -2.0072266310e-04f, 5.0632364530e-05f, 2.7937587450e-04f, 4.5754059302e-04f, 5.6549390931e-04f, 5.9391931665e-04f,
+        5.4439932470e-04f, 4.2839969694e-04f, 2.6535708543e-04f, 7.9324845487e-05f, -1.0421645274e-04f, -2.6180490069e-04f,
+        -3.7497276390e-04f, -4.3223192721e-04f, -4.3013886251e-04f, -3.7313296716e-04f, -2.7244738057e-04f, -1.4414763001e-04f,
+        -6.7307502795e-06f, 1.2147177081e-04f, 2.2464043906e-04f, 2.9136530509e-04f, 3.1578185546e-04f, 2.9794797630e-04f,
+        2.4336882321e-04f, 1.6189473366e-04f, 6.6085480207e-05f, -3.0605902947e-05f, -1.1567754796e-04f, -1.7910380244e-04f,
+        -2.1447544714e-04f, -2.1951482558e-04f, -1.9607673595e-04f, -1.4953409716e-04f, -8.7829747418e-05f, -2.0184752155e-05f,
+        4.4164440759e-05f, 9.7233381497e-05f, 1.3315371001e-04f, 1.4890931190e-04f, 1.4400509052e-04f, 1.2131529380e-04f,
+        8.5206567957e-05f, 4.1559204509e-05f, -3.2491389079e-06f, -4.3335508026e-05f, -7.3955530552e-05f, -9.2098412129e-05f,
+        -9.6655397591e-05f, -8.8423644861e-05f, -6.9771867530e-05f, -4.4203146221e-05f, -1.5750087755e-05f, 1.1581896104e-05f,
+        3.4366312873e-05f, 5.0122973282e-05f, 5.7571816710e-05f, 5.6652302058e-05f, 4.8419751804e-05f, 3.4760369140e-05f,
+        1.8061560486e-05f, 8.1358985144e-07f, -1.4723007536e-05f, -2.6817161293e-05f, -3.4423542213e-05f, -3.7263232734e-05f,
+        -3.5754673979e-05f, -3.0889085242e-05f, -2.4018232987e-05f, -1.6638762104e-05f, -1.0170333984e-05f, -5.7943586859e-06f,
+        6.3745035400e-05f,
+    };
+    float st[kTaps] = {}; int pos = 0;
+    void setup (double, double) {}
+    inline float process (float x)
+    {
+        st[pos] = x;
+        double acc = 0.0; int idx = pos;
+        for (int i = 0; i < kTaps; ++i) { acc += (double) h[i] * st[idx]; if (--idx < 0) idx = kTaps - 1; }
+        if (++pos >= kTaps) pos = 0;
+        return (float) acc;
+    }
+    void reset() { std::fill (std::begin (st), std::end (st), 0.0f); pos = 0; }
+};
+// Pure delay of the guard's group delay, at the 8x rate (for the un-shaped path, so drive-wet blends stay aligned).
+struct GuardDelay
+{
+    float st[NyquistGuard::kDelay8x] = {}; int pos = 0;
+    inline float process (float x) { const float y = st[pos]; st[pos] = x; if (++pos >= NyquistGuard::kDelay8x) pos = 0; return y; }
+    void reset() { std::fill (std::begin (st), std::end (st), 0.0f); pos = 0; }
 };
 } // namespace qz

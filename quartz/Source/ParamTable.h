@@ -14,6 +14,7 @@ enum ParamIndex : int
     pAon, pMode, pPitch, pLink, pFormant, pGender, pADrive, pSpeed, pKey, pScale, pAMix, pAOut,
     // ---- master
     pBypass,
+    pTpLimit,   // 1.1.0: TP LIMIT -1 dBTP (added after bypass so existing indices keep their meaning)
     // ---- per-knob bypass switches (true = knob bypassed)
     bIn, bGate, bBits, bRate, bDrive, bGrit, bTone, bVocode, bCarrier, bLowCut, bHighCut,
     bDouble, bWiden, bDelay, bFb, bReverb, bDecay, bMix, bOut, bIntensity,
@@ -78,6 +79,7 @@ inline constexpr ParamSpec kParams[kNumParams] = {
     { "aout",      "Alter Output",   Kind::Float, -24,     12,     0,      0,    0,   "dB", nullptr },
 
     { "bypass",    "Bypass",         Kind::Bool,   0,      1,      0,      0,    1,   "",   nullptr },
+    { "tplimit",   "TP Limit -1 dBTP", Kind::Bool, 0,    1,      1,      0,    1,   "",   nullptr },   // 1.1.0
 
     { "b_in",       "Bypass Input",      Kind::Bool, 0, 1, 0, 0, 1, "", nullptr },
     { "b_gate",     "Bypass Gate",       Kind::Bool, 0, 1, 0, 0, 1, "", nullptr },

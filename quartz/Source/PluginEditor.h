@@ -55,7 +55,8 @@ private:
     juce::OwnedArray<juce::Component> owned;
     qzui::KnobComp* gem = nullptr;
     qzui::MeterComp *meterIn = nullptr, *meterOut = nullptr;
-    qzui::TextButtonComp *btnAB = nullptr, *btnUndo = nullptr, *btnBypass = nullptr;
+    qzui::TextButtonComp *btnAB = nullptr, *btnUndo = nullptr, *btnBypass = nullptr, *btnTp = nullptr;
+    std::unique_ptr<juce::ParameterAttachment> tpAtt;
     std::unique_ptr<juce::ParameterAttachment> bypassAtt;
     qzui::UpdateBanner* banner = nullptr;
     VersionButton* versionBtn = nullptr;

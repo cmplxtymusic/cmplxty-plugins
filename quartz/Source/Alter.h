@@ -102,12 +102,14 @@ public:
     void setControls (const AlterControls& c) { ctl = c; cg = genderNorm (c.gender); }
 
     // Tube-style drive applied by the owner after the shifter (kept here so tests can use it).
-    float drive (float x, float amount)    // amount 0..10
+    float drive (float x, float amount) { return driveWith (x, amount, driveDC); }   // amount 0..10
+    // 1.1.0: same curve with a caller-owned DC blocker (stereo ALTER-drive path)
+    static float driveWith (float x, float amount, DCBlock& dc)
     {
         if (amount <= 0.001f) return x;
         const float kk = 1.0f + amount * 1.6f, bias = 0.12f * (amount / 10.0f);
         float y = std::tanh (kk * x + bias) - std::tanh (bias);
-        y = driveDC.process (y) / std::sqrt (kk);
+        y = dc.process (y) / std::sqrt (kk);
         const float w = std::min (1.0f, amount * 0.5f);
         return x + w * (y * 1.4f - x);
     }

@@ -80,7 +80,7 @@ void QuartzEditor::Footer::paint (juce::Graphics& g)
 {
     g.setColour (juce::Colour (0xff2a2a2a)); g.fillRect (0, 0, getWidth(), 1);
     const auto f = Fonts::ui (9.0f, 2.0f);
-    ui::text (g, utf8 ("QUARTZ v" QUARTZ_VERSION_STRING " \xC2\xB7 VST3 \xC2\xB7 44.1/48/96 kHz"), { 24, 0, 380, (float) getHeight() }, f, juce::Colour (0xff666666), juce::Justification::centredLeft);
+    ui::text (g, utf8 ("QUARTZ v" QUARTZ_VERSION_STRING " \xC2\xB7 VST3 / CLAP \xC2\xB7 44.1/48/96 kHz"), { 24, 0, 380, (float) getHeight() }, f, juce::Colour (0xff666666), juce::Justification::centredLeft);
     ui::text (g, hint, { 330, 0, 440, (float) getHeight() }, Fonts::ui (9.5f, 0.6f), juce::Colour (0xff9a9a9a));
     ui::text (g, right, { getWidth() - 24.0f - 300.0f, 0, 300, (float) getHeight() }, f, juce::Colour (0xff666666), juce::Justification::centredRight);
 }
@@ -149,6 +149,14 @@ QuartzEditor::QuartzEditor (QuartzProcessor& p)
     btnBypass->onClick = [this] { ctx.toggleGesture (pBypass); };
     btnUndo->onClick = [this] { proc.undo(); };
     btnAB->onClick = [this] { proc.toggleAB(); };
+    // 1.1.0: TP LIMIT -1 dBTP toggle (look-ahead true-peak limiter on the output)
+    btnTp = hbtn ("TP LIMIT -1 dBTP", 1078 - 98 - 8 - 56 - 8 - 62 - 8, "True-peak output limiter: holds the output at or below -1 dBTP (adds no extra latency when switched)");
+    btnTp->onClick = [this] { ctx.toggleGesture (pTpLimit); };
+    tpAtt = std::make_unique<juce::ParameterAttachment> (ctx.P (pTpLimit), [this] (float v)
+    {
+        btnTp->on = v > 0.5f; btnTp->repaint();
+    });
+    tpAtt->sendInitialUpdate();
     bypassAtt = std::make_unique<juce::ParameterAttachment> (ctx.P (pBypass), [this] (float v)
     {
         btnBypass->text = v > 0.5f ? "BYPASS ON" : "BYPASS OFF"; btnBypass->on = v < 0.5f; btnBypass->repaint();

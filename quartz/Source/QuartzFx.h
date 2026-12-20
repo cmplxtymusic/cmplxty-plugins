@@ -1,5 +1,5 @@
 // QUARTZ effect chain (stereo). Effective (post-INTENSITY / post-bypass) parameters in, audio out.
-// Chain: Input -> Gate -> Crush -> Drive(Clip/Fold/Fuzz + Grit, 2x OS) -> Tone -> Vocoder -> Low/High cut
+// Chain: Input -> Gate -> Crush -> Drive(Clip/Fold/Fuzz + Grit, 8x OS) -> Tone -> Vocoder -> Low/High cut
 //        -> Double -> Widen -> Delay -> Reverb -> Mix(dry delayed by latency) -> Output
 #pragma once
 #include "Dsp.h"
@@ -29,7 +29,7 @@ public:
     void prepare (double sampleRate)
     {
         fs = (float) sampleRate;
-        latencySamples = Oversampler2x::latencyBaseSamples() / 2;
+        latencySamples = Oversampler8x::latencyBaseSamples() + NyquistGuard::latencyBaseSamples();   // 56 + 24 (linear-phase guard)
         dryDelay[0].init (latencySamples + 8); dryDelay[1].init (latencySamples + 8);
         // vocoder band centres
         for (int i = 0; i < kBands; ++i) bandFreq[i] = 120.0f * std::pow (8000.0f / 120.0f, (float) i / (float) (kBands - 1));
@@ -58,6 +58,16 @@ public:
         for (auto& d : outDcL) d.setup (fs);
         for (auto& d : outDcR) d.setup (fs);
         for (auto& d : drvDc) d.setup (fs);
+        dcR = std::exp (-2.0 * (double) kPi * 15.0 / fs);
+        for (auto& gq : nqGuard) gq.setup (19500.0, 8.0 * fs);
+        {
+            const double w0 = 2.0 * kPi * 120.0 / fs;
+            const double cw = std::cos (w0), sw = std::sin (w0), alpha = sw / std::sqrt (2.0);
+            const double a0 = 1.0 + alpha;
+            bmB0 = (1.0 + cw) * 0.5 / a0; bmB1 = -(1.0 + cw) / a0; bmB2 = bmB0;
+            bmA1 = -2.0 * cw / a0; bmA2 = (1.0 - alpha) / a0;
+            apB0 = (1.0 - alpha) / a0; apB1 = -2.0 * cw / a0; apB2 = 1.0;
+        }
         reset();
     }
 
@@ -67,6 +77,9 @@ public:
     {
         for (auto& d : dryDelay) d.reset();
         for (auto& o : os) o.reset();
+        for (auto& gq : nqGuard) gq.reset();
+        for (auto& gq : nqDly) gq.reset();
+        foldPrev[0] = foldPrev[1] = gritPrev[0] = gritPrev[1] = fuzzPrev[0] = fuzzPrev[1] = 0.0f;
         for (auto& d : drvDc) d.reset();
         toneLp[0].reset(); toneLp[1].reset();
         voc_reset();
@@ -87,6 +100,9 @@ public:
         for (auto& d : outDcL) d.reset();
         for (auto& d : outDcR) d.reset();
         carPhA = carPhB = 0.0f;
+        for (int c = 0; c < 2; ++c) dcX1[c] = dcY1[c] = dcX2[c] = dcY2[c] = 0.0;
+        for (int c = 0; c < 2; ++c) { ddcX1[c] = ddcY1[c] = ddcX2[c] = ddcY2[c] = 0.0; for (int k2 = 0; k2 < 2; ++k2) { dlcut[c][k2].reset(); dhcut[c][k2].reset(); } }
+        bmZ1[0] = bmZ1[1] = bmZ2[0] = bmZ2[1] = 0.0; apZ1 = apZ2 = 0.0;
         first = true;
     }
 
@@ -115,7 +131,9 @@ private:
     // crush
     float holdVal[2] = {}, srPhase = 0;
     // drive
-    Oversampler2x os[2]; DCBlock drvDc[2];
+    Oversampler8x os[2]; DCBlock drvDc[2];
+    NyquistGuard nqGuard[2]; GuardDelay nqDly[2];
+    float foldPrev[2] = {}, gritPrev[2] = {}, fuzzPrev[2] = {};
     // tone
     OnePoleLP toneLp[2];
     // vocoder
@@ -139,6 +157,15 @@ private:
     // reverb
     float revLen[8]; DelayLine revLine[8]; Allpass revAp[4]; DelayLine preDelay; float revDamp[8] = {}; float revLfo = 0;
     DCBlock outDcL[1], outDcR[1];
+    // 1.1.0 phase-matching copies of the Low/High cut + DC blocker applied to the DRY path while mix < 100%
+    // (crossfaded in over mix 0..2%, so 0% wet stays a pure delayed dry and nulls exactly).
+    SVF dlcut[2][2], dhcut[2][2];
+    double ddcX1[2] = {}, ddcY1[2] = {}, ddcX2[2] = {}, ddcY2[2] = {};
+    // 1.1.0 wet-path bass mono + DC blocker state
+    double dcR = 0.998;   // see prepare
+    double bmB0 = 0, bmB1 = 0, bmB2 = 0, bmA1 = 0, bmA2 = 0, apB0 = 0, apB1 = 0, apB2 = 1;
+    double bmZ1[2] = {}, bmZ2[2] = {}, apZ1 = 0, apZ2 = 0;
+    double dcX1[2] = {}, dcY1[2] = {}, dcX2[2] = {}, dcY2[2] = {};
 
     static inline float polyblep (float t, float dt)
     {
@@ -149,6 +176,34 @@ private:
 
     static inline float shClip (float x) { const float xc = clampf (x, -1.5f, 1.5f); return xc - 0.148148f * xc * xc * xc; }
     static inline float shFold (float x) { float p = x * 0.25f; p -= std::floor (p + 0.5f); return p > 0.25f ? 2.0f - 4.0f * p : (p < -0.25f ? -2.0f - 4.0f * p : 4.0f * p); }
+    // Antiderivative of shFold. Period 8 in x; on [0,4]: x^2/2, then 2x - x^2/2 - 1, then x^2/2 - 4x + 8; even symmetry.
+    static inline float shFoldAD (float x)
+    {
+        float u = std::fabs (x);
+        u -= 8.0f * std::floor (u * 0.125f);
+        if (u > 4.0f) u = 8.0f - u;
+        if (u <= 1.0f) return 0.5f * u * u;
+        if (u <= 3.0f) return 2.0f * u - 0.5f * u * u - 1.0f;
+        return 0.5f * u * u - 4.0f * u + 8.0f;
+    }
+    static inline float shFuzzAD (float x)
+    {
+        if (x >= 0.0f) return x + (std::exp (-2.2f * x) - 1.0f) / 2.2f;
+        return -0.85f * (x - (std::exp (1.5f * x) - 1.0f) / 1.5f);
+    }
+    // 1st-order ADAA: (F(x) - F(x1)) / (x - x1), midpoint fallback when the step is tiny.
+    static inline float adaaFuzz (float x, float x1)
+    {
+        const float d = x - x1;
+        if (std::fabs (d) < 1.0e-4f) return shFuzz (0.5f * (x + x1));
+        return (shFuzzAD (x) - shFuzzAD (x1)) / d;
+    }
+    static inline float adaaFold (float x, float x1)
+    {
+        const float d = x - x1;
+        if (std::fabs (d) < 1.0e-4f) return shFold (0.5f * (x + x1));
+        return (shFoldAD (x) - shFoldAD (x1)) / d;
+    }
     static inline float shFuzz (float x) { return x >= 0 ? 1.0f - std::exp (-2.2f * x) : -(1.0f - std::exp (1.5f * x)) * 0.85f; }
 
     void setT (Smooth& s, float v) { s.tgt = v; if (first) s.cur = v; }
@@ -220,6 +275,8 @@ private:
             {
                 lcut[ch][0].set (hp, 0.5412f, fs); lcut[ch][1].set (hp, 1.3066f, fs);
                 hcut[ch][0].set (lp, 0.5412f, fs); hcut[ch][1].set (lp, 1.3066f, fs);
+                dlcut[ch][0].set (hp, 0.5412f, fs); dlcut[ch][1].set (hp, 1.3066f, fs);
+                dhcut[ch][0].set (lp, 0.5412f, fs); dhcut[ch][1].set (lp, 1.3066f, fs);
             }
         }
 
@@ -276,21 +333,30 @@ private:
             else { srPhase = 0; holdVal[0] = x[0]; holdVal[1] = x[1]; }
             if (bitsOn) for (int ch = 0; ch < 2; ++ch) x[ch] = std::floor (x[ch] * levels + 0.5f) * invLevels;
 
-            // ---- drive (2x OS)
+            // ---- drive (8x OS, 1.1.0)
             const float wet = lerp (driveWetPrev, c.driveWet.cur, t);
             for (int ch = 0; ch < 2; ++ch)
             {
-                float h0, h1; os[ch].up (x[ch], h0, h1);
-                float o[2] = { h0, h1 };
-                for (int k = 0; k < 2; ++k)
+                float o[8]; os[ch].up (x[ch], o);
+                for (int k = 0; k < 8; ++k)
                 {
                     const float pre = o[k] * driveG + bias;
-                    float y = wC * shClip (pre) + wF * shFold (pre) + wZ * shFuzz (pre) - biasDC;
-                    if (gritN > 0.001f) y += gritN * 0.5f * (shFold (y * 2.4f) - y);
+                    const float foldY = adaaFold (pre, foldPrev[ch]);
+                    foldPrev[ch] = pre; fuzzPrev[ch] = pre;
+                    float y = wC * shClip (pre) + wF * foldY + wZ * adaaFuzz (pre, fuzzPrev[ch]) - biasDC;
+                    if (gritN > 0.001f)
+                    {
+                        const float gy = y * 2.4f;
+                        y += gritN * 0.5f * (adaaFold (gy, gritPrev[ch]) - y);
+                        gritPrev[ch] = gy;
+                    }
+                    else gritPrev[ch] = y * 2.4f;
                     y *= driveComp;
-                    o[k] = o[k] + wet * (y - o[k]);
+                    y = nqGuard[ch].process (y);   // 1.1.0 linear-phase nyquist guard (8x domain, before decimation)
+                    const float od = nqDly[ch].process (o[k]);   // same 24-sample guard delay on the un-shaped path
+                    o[k] = od + wet * (y - od);
                 }
-                float yy = os[ch].down (o[0], o[1]);
+                float yy = os[ch].down (o);
                 x[ch] = drvDc[ch].process (yy);
             }
 
@@ -415,12 +481,57 @@ private:
                 x[0] += revAmt * 0.9f * oL; x[1] += revAmt * 0.9f * oR;
             }
 
+            // ---- 1.1.0 wet-path output conditioning (before the dry/wet mix so 0% wet stays a pure delayed dry):
+            //      120 Hz LR4 side-only bass mono (mid gets the matching allpass) + 2-stage 15 Hz DC blocker
+            {
+                double l = x[0], r = x[1];
+                const double mid = 0.5 * (l + r), side = 0.5 * (l - r);
+                // Mid is left untouched: an allpass here would rotate the wet low end against the dry path (comb at 50% mix).
+                const double mOut = mid;
+                const double s1 = bmB0 * side + bmZ1[0];
+                bmZ1[0] = bmB1 * side - bmA1 * s1 + bmZ2[0];
+                bmZ2[0] = bmB2 * side - bmA2 * s1;
+                const double s2 = bmB0 * s1 + bmZ1[1];
+                bmZ1[1] = bmB1 * s1 - bmA1 * s2 + bmZ2[1];
+                bmZ2[1] = bmB2 * s1 - bmA2 * s2;
+                l = mOut + s2; r = mOut - s2;
+                double o[2];
+                const double in2[2] = { l, r };
+                for (int c = 0; c < 2; ++c)
+                {
+                    const double y1 = in2[c] - dcX1[c] + dcR * dcY1[c]; dcX1[c] = in2[c]; dcY1[c] = y1;
+                    const double y2 = y1 - dcX2[c] + dcR * dcY2[c];     dcX2[c] = y1;     dcY2[c] = y2;
+                    if (std::fabs (dcY1[c]) < 1e-25) dcY1[c] = 0.0;
+                    if (std::fabs (dcY2[c]) < 1e-25) dcY2[c] = 0.0;
+                    o[c] = y2;
+                }
+                x[0] = sanitize ((float) o[0]); x[1] = sanitize ((float) o[1]);
+            }
+
             // ---- mix + output
             const float mx = lerp (mixPrev, c.mix.cur, t);
             const float g = lerp (outPrev, outNow, t);
-            const float dl = dryDelay[0].readInt (latencySamples + 1), dr = dryDelay[1].readInt (latencySamples + 1);
+            float dl = dryDelay[0].readInt (latencySamples + 2), dr = dryDelay[1].readInt (latencySamples + 2);   // 1.1.0: dry aligned to the wet impulse peak (reported PDC)
+            {
+                float fd[2] = { dl, dr };
+                for (int ch = 0; ch < 2; ++ch)
+                {
+                    float y = fd[ch];
+                    { float l, b, h; dlcut[ch][0].process (y, l, b, h); y = h; dlcut[ch][1].process (y, l, b, h); y = h; }
+                    { float l, b, h; dhcut[ch][0].process (y, l, b, h); y = l; dhcut[ch][1].process (y, l, b, h); y = l; }
+                    const double y1 = (double) y - ddcX1[ch] + dcR * ddcY1[ch]; ddcX1[ch] = y; ddcY1[ch] = y1;
+                    const double y2 = y1 - ddcX2[ch] + dcR * ddcY2[ch];        ddcX2[ch] = y1; ddcY2[ch] = y2;
+                    if (std::fabs (ddcY1[ch]) < 1e-25) ddcY1[ch] = 0.0;
+                    if (std::fabs (ddcY2[ch]) < 1e-25) ddcY2[ch] = 0.0;
+                    fd[ch] = sanitize ((float) y2);
+                }
+                const float u = clampf (mx * 50.0f, 0.0f, 1.0f);
+                const float w = 0.5f - 0.5f * std::cos (kPi * u);
+                dl += w * (fd[0] - dl); dr += w * (fd[1] - dr);
+            }
             float yl = (dl * (1.0f - mx) + x[0] * mx) * g, yr = (dr * (1.0f - mx) + x[1] * mx) * g;
-            yl = clampf (sanitize (yl), -4.0f, 4.0f); yr = clampf (sanitize (yr), -4.0f, 4.0f);
+            // 1.1.0: no +/-4 (+12 dBFS) clamp here; float headroom passes +6 dBFS cleanly, the TP limiter is the only ceiling
+            yl = sanitize (yl); yr = sanitize (yr);
             L[i] = yl; R[i] = yr;
         }
         // NaN guard on internal state (cheap): reset if exploded
