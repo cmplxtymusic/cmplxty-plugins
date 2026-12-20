@@ -25,12 +25,13 @@
 #include <cstdint>
 #include <cstring>
 #include <vector>
+#include "Oversampler.h"
 
 namespace df
 {
 constexpr int    kMaxChannels = 2;
 constexpr int    kCtlInterval = 8;     // coefficient refresh period (samples)
-constexpr int    kLatency     = 0;     // the allpass Hilbert pair has no latency
+constexpr int    kLatency     = 0;     // the allpass Hilbert pair has no latency (1.2.0: the processor adds the output stage look-ahead)
 constexpr double kPi          = 3.14159265358979323846;
 
 // ---- Hilbert allpass pair, coefficients from tools/design_hilbert.py 7 0.0004 ----
@@ -57,7 +58,8 @@ struct HilbertChain
             s2[i] = c[i] * y - x;
             x = y;
         }
-        if (useDelay) { const double o = delay; delay = x; return o; }
+        if (useDelay) { const double o = delay; delay = x; x = o; }
+        if (! std::isfinite (x)) { reset(); return 0.0; }   // 1.2.0: never let a non-finite value live in the recursive state
         return x;
     }
 };
@@ -98,6 +100,7 @@ struct XoverCoefs
 struct SvfState
 {
     double ic1[kMaxSections] {}, ic2[kMaxSections] {};
+    inline bool bad() const { for (int i = 0; i < kMaxSections; ++i) if (! std::isfinite (ic1[i]) || ! std::isfinite (ic2[i])) return true; return false; }
     void reset() { for (int i = 0; i < kMaxSections; ++i) ic1[i] = ic2[i] = 0.0; }
     // low-pass cascade
     inline double lp (const XoverCoefs& c, double x)
@@ -125,6 +128,61 @@ struct SvfState
             ic1[i] = 2.0 * v1 - ic1[i]; ic2[i] = 2.0 * v2 - ic2[i];
             x = x - k.k * v1 - v2;
         }
+        return x;
+    }
+};
+
+// ---- 1.2.0 feedback-loop Nyquist / DC guard: cascades of TPT SVF sections (double) ----
+struct GuardLp
+{
+    static constexpr int kN = 4;
+    double a1[kN] {}, a2[kN] {}, a3[kN] {}, k[kN] {};
+    double ic1[kN] {}, ic2[kN] {};
+    void set (double fc, double sr)
+    {
+        static const double q8[4] = { 0.5097955791041592, 0.6013448869350453, 0.8999762231364156, 2.5629154477415055 };
+        fc = std::min (fc, sr * 0.45);
+        const double g = std::tan (kPi * fc / sr);
+        for (int i = 0; i < kN; ++i) { k[i] = 1.0 / q8[i]; a1[i] = 1.0 / (1.0 + g * (g + k[i])); a2[i] = g * a1[i]; a3[i] = g * a2[i]; }
+    }
+    void reset() { for (int i = 0; i < kN; ++i) ic1[i] = ic2[i] = 0.0; }
+    inline double tick (double x)
+    {
+        for (int i = 0; i < kN; ++i)
+        {
+            const double v3 = x - ic2[i];
+            const double v1 = a1[i] * ic1[i] + a2[i] * v3;
+            const double v2 = ic2[i] + a2[i] * ic1[i] + a3[i] * v3;
+            ic1[i] = 2.0 * v1 - ic1[i]; ic2[i] = 2.0 * v2 - ic2[i];
+            x = v2;
+        }
+        if (! std::isfinite (x)) { reset(); return 0.0; }
+        return x;
+    }
+};
+struct GuardHp
+{
+    static constexpr int kN = 2;
+    double a1[kN] {}, a2[kN] {}, a3[kN] {}, k[kN] {};
+    double ic1[kN] {}, ic2[kN] {};
+    void set (double fc, double sr)
+    {
+        static const double q4[2] = { 0.541196100146197, 1.3065629648763766 };
+        const double g = std::tan (kPi * fc / sr);
+        for (int i = 0; i < kN; ++i) { k[i] = 1.0 / q4[i]; a1[i] = 1.0 / (1.0 + g * (g + k[i])); a2[i] = g * a1[i]; a3[i] = g * a2[i]; }
+    }
+    void reset() { for (int i = 0; i < kN; ++i) ic1[i] = ic2[i] = 0.0; }
+    inline double tick (double x)
+    {
+        for (int i = 0; i < kN; ++i)
+        {
+            const double v3 = x - ic2[i];
+            const double v1 = a1[i] * ic1[i] + a2[i] * v3;
+            const double v2 = ic2[i] + a2[i] * ic1[i] + a3[i] * v3;
+            ic1[i] = 2.0 * v1 - ic1[i]; ic2[i] = 2.0 * v2 - ic2[i];
+            x = x - k[i] * v1 - v2;
+        }
+        if (! std::isfinite (x)) { reset(); return 0.0; }
         return x;
     }
 };
@@ -180,6 +238,8 @@ public:
         sr = std::max (8000.0, sampleRate); nch = std::max (1, std::min (kMaxChannels, channels));
         auto tc = [this] (double sec) { return 1.0 - std::exp (-1.0 / (sec * sr)); };
         aShift = tc (0.015); aGain = tc (0.010); aXo = tc (0.015); aDry = tc (0.008);
+        slopeStep = 1.0 / std::max (1.0, 0.010 * sr);
+        for (auto& c : ch) { c.fbLp.set (0.30 * sr, sr); c.fbLp2.set (0.30 * sr, sr); c.fbHp.set (20.0, sr); c.osUp.setFactor (8); c.osDn.setFactor (8); }
         reset();
     }
 
@@ -189,7 +249,8 @@ public:
                              c.resetFilters(); c.fbState = 0.0; c.phase = 0.0; c.shiftCur = 0.0; }
         // jump smoothers to their targets
         keyCur = 0.0;
-        snap = true; heldCount = 0; ctlCounter = 0;
+        snap = true; heldCount = 0; ctlCounter = 0; slopeFade = 1.0; activeBank = 0;
+        for (auto& c : ch) { c.fbLp.reset(); c.fbLp2.reset(); c.fbHp.reset(); c.osUp.reset(); c.osDn.reset(); }
     }
 
     void setParams (const Params& p) { target = p; }
@@ -214,6 +275,9 @@ public:
     const SampleTap& inTap()  const noexcept { return tapIn; }
     const SampleTap& outTap() const noexcept { return tapOut; }
     double sampleRate() const noexcept { return sr; }
+    // 1.2.0: how much of the last processed sample was the true-wire dry copy (1 = fully neutral / mix 0 / shift off)
+    double dryAmount() const noexcept { return dryAmt; }
+    void setDryTrace (double* t) noexcept { dryTrace = t; }   // optional per-sample record for the processor's aligned dry blend
 
     // in-place processing
     void process (float* const* chans, int numChans, int n)
@@ -244,7 +308,9 @@ public:
                           || (std::fabs (base) < 1.0e-9
                               && std::fabs (half) < 1.0e-9
                               && std::fabs ((double) p.feedback) < 1.0e-9
-                              && ! p.keyOn);
+                              && ! p.keyOn)
+                          || (double) p.mix <= 0.0;            // 1.2.0: mix 0 is the dry signal (latency-aligned in the processor)
+
 
         if (snap)
         {
@@ -256,7 +322,17 @@ public:
             }
             slopeCur = p.slope; coefL.set (xoLc, sr, slopeCur); coefH.set (xoHc, sr, slopeCur); dryAmt = wantDry ? 1.0 : 0.0; snap = false;
         }
-        if (p.slope != slopeCur) { slopeCur = p.slope; for (auto& c : ch) c.resetFilters(); coefL.set (xoLc, sr, slopeCur); coefH.set (xoHc, sr, slopeCur); }
+        if (p.slope != slopeCur)
+        {
+            // 1.2.0: clickless slope change. The old slope keeps running on its own filter bank while the new slope starts from
+            // cleared states on the other bank; the two splits are crossfaded over ~10 ms (raised cosine).
+            slopeOld = slopeCur; slopeCur = p.slope;
+            for (auto& c : ch) c.bank[1 - activeBank].reset();
+            activeBank = 1 - activeBank;
+            slopeFade = 0.0;
+            coefL.set (xoLc, sr, slopeCur); coefH.set (xoHc, sr, slopeCur);
+            coefLo.set (xoLc, sr, slopeOld); coefHo.set (xoHc, sr, slopeOld);
+        }
 
         for (int i = 0; i < n; ++i)
         {
@@ -269,24 +345,38 @@ public:
             if (dryAmt < 1.0e-7) dryAmt = 0.0;
             keyCur += aShift * (keyTarget - keyCur);
             xoLc += aXo * (xoL - xoLc); xoHc += aXo * (xoH - xoHc);
-            if (++ctlCounter >= kCtlInterval) { ctlCounter = 0; coefL.set (xoLc, sr, slopeCur); coefH.set (xoHc, sr, slopeCur); }
+            if (++ctlCounter >= kCtlInterval)
+            {
+                ctlCounter = 0; coefL.set (xoLc, sr, slopeCur); coefH.set (xoHc, sr, slopeCur);
+                if (slopeFade < 1.0) { coefLo.set (xoLc, sr, slopeOld); coefHo.set (xoHc, sr, slopeOld); }
+            }
+            double fadeNew = 1.0;
+            const bool fading = slopeFade < 1.0;
+            if (fading) { slopeFade = std::min (1.0, slopeFade + slopeStep); fadeNew = 0.5 - 0.5 * std::cos (kPi * slopeFade); }
 
             double inMono = 0.0, outMono = 0.0;
             for (int c = 0; c < nc; ++c)
             {
                 Chan& s = ch[c];
-                const double x = (double) chans[c][i];
+                double x = (double) chans[c][i];
+                if (! std::isfinite (x) || std::fabs (x) > 1.0e6) x = 0.0;   // 1.2.0: input sanitiser
                 // split
-                const double lpH = s.hLp.lp (coefH, x);
-                const double hpH = s.hHp.hp (coefH, x);
-                const double low = s.lLp.lp (coefL, lpH);
-                const double mid = s.lHp.hp (coefL, lpH);
-                const double highAp = s.aLp.lp (coefL, hpH) + s.aHp.hp (coefL, hpH);   // allpass-compensates the high band against the low/mid split
+                double low, mid, highAp;
+                splitBands (s.bank[activeBank], coefL, coefH, x, low, mid, highAp);
+                if (fading)
+                {
+                    double lo2, mid2, hi2;
+                    splitBands (s.bank[1 - activeBank], coefLo, coefHo, x, lo2, mid2, hi2);
+                    low = lo2 + fadeNew * (low - lo2); mid = mid2 + fadeNew * (mid - mid2); highAp = hi2 + fadeNew * (highAp - hi2);
+                }
                 // band routing: removed bands merge into the middle one
                 const double lowU = wl * low, highU = wh * highAp;
                 const double midU = mid + (1.0 - wl) * low + (1.0 - wh) * highAp;
                 // shift
-                const double fb = fbC * softClip (s.fbState);
+                // 1.2.0: feedback guard - 8th-order LP (~0.30 fs) stops repeated upward shifts from climbing into Nyquist and
+                // wrapping back; 4th-order HP (20 Hz) stops repeated downward shifts from piling up at DC.
+                const double fbg = s.fbHp.tick (s.fbLp.tick (s.fbState));
+                const double fb = fbC * s.fbLp2.tick (s.clipOs (fbg));   // post-clip LP: removes harmonics the clip creates above the guard band
                 const double midIn = midU + fb;
                 const double I = s.hi.tick (midIn), Q = s.hq.tick (midIn);
                 const double spreadOff = nch == 1 ? 0.0 : sgn[c] * half;
@@ -302,16 +392,25 @@ public:
                 const double y = gl * lowO + gh * highO + gm * ((1.0 - mixC) * dry + mixC * S);
                 const double out = dryAmt * x + (1.0 - dryAmt) * y;
                 // Snap to exact input once the crossfade has settled, so a null test at 0 Hz is digital-zero.
-                const double o = (dryAmt >= 0.999999) ? x : out;
+                double o = (dryAmt >= 0.999999) ? x : out;
+                if (! std::isfinite (o) || s.bad()) { s.resetAll(); o = 0.0; }
                 chans[c][i] = (float) o;
                 inMono += x; outMono += o;
             }
+            if (dryTrace != nullptr) dryTrace[i] = dryAmt;
             if (tapOn) { const double k = 1.0 / std::max (1, nc); tapIn.push ((float) (inMono * k)); tapOut.push ((float) (outMono * k)); }
         }
         // channels beyond what we process (should not happen) are left untouched
     }
 
 private:
+    static inline double softClipD (double x)
+    {
+        const double a = std::fabs (x);
+        if (a <= 0.8) return x;
+        const double y = 0.8 + 0.2 * std::tanh ((a - 0.8) / 0.2);
+        return x < 0 ? -y : y;
+    }
     static inline double softClip (double x)
     {
         const double a = std::fabs (x);
@@ -323,12 +422,38 @@ private:
     struct Chan
     {
         HilbertChain hi, hq, lowI, highI, dryI;
-        SvfState hLp, hHp, lLp, lHp, aLp, aHp;
+        struct Bank { SvfState hLp, hHp, lLp, lHp, aLp, aHp;
+                      void reset() { hLp.reset(); hHp.reset(); lLp.reset(); lHp.reset(); aLp.reset(); aHp.reset(); }
+                      bool bad() const { return hLp.bad() || hHp.bad() || lLp.bad() || lHp.bad() || aLp.bad() || aHp.bad(); } };
+        Bank bank[2];
+        GuardLp fbLp, fbLp2; GuardHp fbHp;
+        cmx::Oversampler osUp, osDn;
+        // 8x oversampled feedback soft clip (linear below 0.8, so quiet feedback is unchanged apart from the oversampler's tiny group delay)
+        inline double clipOs (double x)
+        {
+            float hi[8];
+            osUp.up ((float) x, hi);
+            for (int k = 0; k < 8; ++k) hi[k] = (float) softClipD ((double) hi[k]);
+            const double y = (double) osDn.down (hi);
+            return std::isfinite (y) ? y : 0.0;
+        }
         double fbState = 0.0, phase = 0.0, shiftCur = 0.0;
-        void resetFilters() { hLp.reset(); hHp.reset(); lLp.reset(); lHp.reset(); aLp.reset(); aHp.reset(); }
+        void resetFilters() { bank[0].reset(); bank[1].reset(); }
+        void resetAll() { resetFilters(); hi.reset(); hq.reset(); lowI.reset(); highI.reset(); dryI.reset(); fbLp.reset(); fbLp2.reset(); fbHp.reset(); fbState = 0.0; }
+        bool bad() const { return bank[0].bad() || bank[1].bad() || ! std::isfinite (fbState); }
     };
+    static inline void splitBands (Chan::Bank& b, const XoverCoefs& cL, const XoverCoefs& cH, double x, double& low, double& mid, double& highAp)
+    {
+        const double lpH = b.hLp.lp (cH, x);
+        const double hpH = b.hHp.hp (cH, x);
+        low = b.lLp.lp (cL, lpH);
+        mid = b.lHp.hp (cL, lpH);
+        highAp = b.aLp.lp (cL, hpH) + b.aHp.hp (cL, hpH);   // allpass-compensates the high band against the low/mid split
+    }
     Chan ch[kMaxChannels];
-    XoverCoefs coefL, coefH;
+    XoverCoefs coefL, coefH, coefLo, coefHo;
+    int activeBank = 0, slopeOld = Slope48;
+    double slopeFade = 1.0, slopeStep = 1.0 / 480.0;
     Params target;
     double sr = 48000.0, aShift = 0.001, aGain = 0.002, aXo = 0.001, aDry = 0.002;
     double wl = 1, wh = 1, gl = 1, gm = 1, gh = 1, mixC = 1, fbC = 0, xoLc = 200, xoHc = 4000, keyCur = 0, dryAmt = 1;
@@ -337,6 +462,7 @@ private:
     std::array<int, 16> held {};
     std::atomic<bool> displayActive { false };
     SampleTap tapIn, tapOut;
+    double* dryTrace = nullptr;
 };
 
 // ---- FFT + spectrum analysis for the display ----

@@ -221,6 +221,8 @@ private:
     Tog lowBand, highBand, soloLow, soloMid, soloHigh, eco;
     Section shiftSec, wideSec, keySec;
     juce::TextButton undoBtn { "UNDO" }, redoBtn { "REDO" };
+    juce::TextButton tpBtn { "TP LIMIT -1 dBTP" };   // 1.2.0 header toggle, wired to tplimit (on by default)
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> tpAtt;
     juce::Rectangle<int> bandArea[3], shiftArea, stereoArea, outArea, keyArea, footerArea;
     dfui::PopupOverlay popup;
     pk::PresetBar presetBar { proc.presets };

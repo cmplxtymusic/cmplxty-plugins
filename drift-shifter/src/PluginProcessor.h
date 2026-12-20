@@ -2,6 +2,7 @@
 #include "SmoothBypass.h"
 #include <juce_audio_processors/juce_audio_processors.h>
 #include "DriftDSP.h"
+#include "OutputStage.h"
 #include "PresetKit.h"
 #include "UpdateCheck.h"
 
@@ -19,7 +20,7 @@ public:
     bool isBusesLayoutSupported (const BusesLayout&) const override;
     void processBlock (juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
     // host bypass: a real parameter with a short, latency-matched crossfade (no click, no timing jump)
-    void processBlockBypassed (juce::AudioBuffer<float>& b, juce::MidiBuffer& m) override { processBlock (b, m); }
+    void processBlockBypassed (juce::AudioBuffer<float>& b, juce::MidiBuffer& m) override { hostBypassed = true; processBlock (b, m); hostBypassed = false; }
     juce::AudioProcessorParameter* getBypassParameter() const override { return bypassParam; }
 
     juce::AudioProcessorEditor* createEditor() override;
@@ -59,6 +60,22 @@ private:
     } P {};
 
     juce::AudioParameterBool* bypassParam = nullptr;
+    bool hostBypassed = false;   // set while the host calls processBlockBypassed
+    std::atomic<float>* tpParam = nullptr;
+
+    // 1.2.0 output path: output stage (bass mono, DC blockers, -1 dBTP look-ahead limiter) on the processed signal, blended
+    // per sample with the latency-aligned dry input wherever the engine is in its true-wire state (neutral, mix 0, shift off),
+    // and with the latency-aligned dry input again for host bypass. All three paths carry the same constant delay.
+    df::out::OutputStage outStage;
+    df::out::NeutralLimiter neutralLim;   // 1.2.0: TP limiter on the neutral / true-wire path (bit-exact below the ceiling)
+    std::vector<float> limDry[2];
+    std::vector<float> dryIn[2], dryDel[2];
+    std::vector<double> dryTrace;
+    std::vector<float> dRing[2];
+    int dW = 0, lat = 0;
+    float wireG = 1.0f, byG = 0.0f, fadeStep = 0.002f;
+    bool fadePrimed = false;
+    juce::AudioBuffer<float> stageBuf;
     cmx::SmoothBypass bypass;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (DriftProcessor)

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(Drift VERSION 1.1.0 LANGUAGES C CXX)
+project(Drift VERSION 1.2.0 LANGUAGES C CXX)
 # Linux builds are for the tests only; the box sysroot has no libxi headers
 if(UNIX AND NOT APPLE)
     add_compile_definitions(JUCE_USE_XINPUT=0)
@@ -81,3 +81,12 @@ target_link_libraries(DriftScreenshot PRIVATE DFAssets juce::juce_audio_utils ju
 target_compile_definitions(DriftScreenshot PUBLIC JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_MODAL_LOOPS_PERMITTED=1
     JUCE_STANDALONE_APPLICATION=0 DF_VERSION_STRING="${PROJECT_VERSION}")
 set_target_properties(DriftScreenshot PROPERTIES EXCLUDE_FROM_ALL TRUE)
+
+# 1.2.0 offline verification renderer (not installed, not part of the default CI build)
+juce_add_console_app(DriftRender PRODUCT_NAME "DriftRender")
+target_sources(DriftRender PRIVATE test/render.cpp src/PluginProcessor.cpp src/PluginEditor.cpp src/Presets.cpp)
+target_include_directories(DriftRender PRIVATE src)
+target_link_libraries(DriftRender PRIVATE DFAssets juce::juce_audio_utils juce::juce_recommended_config_flags)
+target_compile_definitions(DriftRender PUBLIC JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_MODAL_LOOPS_PERMITTED=1
+    JUCE_STANDALONE_APPLICATION=0 DF_VERSION_STRING="${PROJECT_VERSION}")
+set_target_properties(DriftRender PROPERTIES EXCLUDE_FROM_ALL TRUE)

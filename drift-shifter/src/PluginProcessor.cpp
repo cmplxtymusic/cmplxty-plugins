@@ -77,6 +77,8 @@ APVTS::ParameterLayout DriftProcessor::createLayout()
     // display
     toggle ("eco", "Eco Mode", false);
     p.push_back (std::make_unique<juce::AudioParameterBool> (juce::ParameterID { "bypass", 1 }, "Bypass", false));
+    // 1.2.0: output true-peak limiter. Appended so existing parameter indices / host automation stay put.
+    p.push_back (std::make_unique<juce::AudioParameterBool> (juce::ParameterID { "tplimit", 1 }, "TP Limit -1 dBTP", true));
     return { p.begin(), p.end() };
 }
 
@@ -88,10 +90,11 @@ DriftProcessor::DriftProcessor()
 {
     bypassParam = dynamic_cast<juce::AudioParameterBool*> (apvts.getParameter ("bypass"));
     presets.keepIds.addIfNotAlreadyThere ("bypass");   // presets never bypass / un-bypass
-    presets.keepIds = { "eco" };   // a display preference, not part of the sound
+    presets.keepIds = { "eco", "bypass", "tplimit" };   // display preference, bypass and the user's safety-ceiling choice
     auto g = [this] (const char* id) { return apvts.getRawParameterValue (id); };
     P = { g ("coarse"), g ("fine"), g ("shiftOn"), g ("spread"), g ("wide"), g ("mix"), g ("feedback"), g ("keyOn"), g ("keyAmt"),
           g ("lowBand"), g ("highBand"), g ("xoLow"), g ("xoHigh"), g ("slope"), g ("soloLow"), g ("soloMid"), g ("soloHigh") };
+    tpParam = apvts.getRawParameterValue ("tplimit");
     setLatencySamples (df::kLatency);
 }
 
@@ -104,10 +107,19 @@ bool DriftProcessor::isBusesLayoutSupported (const BusesLayout& l) const
 
 void DriftProcessor::prepareToPlay (double sr, int maxBlock)
 {
-    bypass.prepare (sr, maxBlock, juce::jmax (1, getMainBusNumOutputChannels()), df::kLatency);
+    const int mb = juce::jmax (maxBlock, 64);
     engine.prepare (sr, juce::jmax (1, getMainBusNumOutputChannels()));
+    outStage.prepare (sr);
+    neutralLim.prepare (sr);
+    lat = outStage.latency();
+    for (int c = 0; c < 2; ++c) { dryIn[c].assign ((size_t) mb, 0.0f); dryDel[c].assign ((size_t) mb, 0.0f); limDry[c].assign ((size_t) mb, 0.0f); dRing[c].assign ((size_t) lat + 1, 0.0f); }
+    dryTrace.assign ((size_t) mb, 1.0);
+    stageBuf.setSize (2, mb, false, true, false);
+    engine.setDryTrace (dryTrace.data());
+    dW = 0; fadePrimed = false;
+    fadeStep = (float) (1.0 / juce::jmax (1.0, 0.010 * sr));
     heldNote.store (-1);
-    setLatencySamples (df::kLatency);
+    setLatencySamples (lat);   // 1.2.0: constant 1 ms look-ahead of the output stage (TP on or off)
 }
 
 void DriftProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi)
@@ -116,7 +128,33 @@ void DriftProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiB
     const int nCh = juce::jmin (buffer.getNumChannels(), df::kMaxChannels);
     const int n = buffer.getNumSamples();
     for (int c = getTotalNumInputChannels(); c < getTotalNumOutputChannels(); ++c) buffer.clear (c, 0, n);
-    bypass.pushDry (buffer);
+    if (n <= 0 || nCh <= 0) return;
+    if (n > (int) dryTrace.size())   // host broke its promised block size: grow (rare)
+    {
+        for (int c = 0; c < 2; ++c) { dryIn[c].resize ((size_t) n, 0.0f); dryDel[c].resize ((size_t) n, 0.0f); limDry[c].resize ((size_t) n, 0.0f); }
+        dryTrace.resize ((size_t) n, 1.0); stageBuf.setSize (2, n, false, true, false);
+        engine.setDryTrace (dryTrace.data());
+    }
+    // sanitised input copy + latency-aligned dry copy
+    for (int c = 0; c < 2; ++c)
+    {
+        const float* x = buffer.getReadPointer (juce::jmin (c, nCh - 1));
+        auto& ring = dRing[c]; const int size = lat + 1;
+        int wp = dW;
+        for (int i = 0; i < n; ++i)
+        {
+            float v = x[i];
+            if (! std::isfinite (v) || std::fabs (v) > 1.0e6f) v = 0.0f;
+            dryIn[c][(size_t) i] = v;
+            ring[(size_t) wp] = v;
+            int rp = wp - lat; if (rp < 0) rp += size;
+            dryDel[c][(size_t) i] = ring[(size_t) rp];
+            if (++wp == size) wp = 0;
+        }
+        if (c == 1) dW = wp;
+    }
+    if (nCh == 1) { float* x = buffer.getWritePointer (0); for (int i = 0; i < n; ++i) x[i] = dryIn[0][(size_t) i]; }
+    else for (int c = 0; c < 2; ++c) { float* x = buffer.getWritePointer (c); for (int i = 0; i < n; ++i) x[i] = dryIn[c][(size_t) i]; }
 
     df::Params p;
     auto on = [] (std::atomic<float>* a) { return a->load() > 0.5f; };
@@ -126,6 +164,8 @@ void DriftProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiB
     p.lowBand = on (P.lowBand); p.highBand = on (P.highBand); p.xoLowHz = P.xoLow->load(); p.xoHighHz = P.xoHigh->load();
     p.slope = juce::jlimit (0, (int) df::NumSlopes - 1, (int) std::lround (P.slope->load()));
     p.soloLow = on (P.soloLow); p.soloMid = on (P.soloMid); p.soloHigh = on (P.soloHigh);
+    for (auto* v : { &p.coarseHz, &p.fineHz, &p.spreadHz, &p.mix, &p.feedback, &p.keyHzPerSemi, &p.xoLowHz, &p.xoHighHz })
+        if (! std::isfinite (*v)) *v = 0.0f;
     engine.setParams (p);
 
     // MIDI notes drive keytrack; the block is split at every note event so that the offset follows sample-accurately
@@ -136,6 +176,7 @@ void DriftProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiB
     {
         if (end <= pos) return;
         float* off[df::kMaxChannels] = { ptrs[0] ? ptrs[0] + pos : nullptr, ptrs[1] ? ptrs[1] + pos : nullptr };
+        engine.setDryTrace (dryTrace.data() + pos);
         engine.process (off, nCh, end - pos);
         pos = end;
     };
@@ -150,7 +191,44 @@ void DriftProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiB
     }
     renderTo (n);
     heldNote.store (engine.currentNote(), std::memory_order_relaxed);
-    bypass.mix (buffer, bypassParam->get());
+
+    // output stage on the processed signal (always adds the constant look-ahead delay)
+    float* sL = stageBuf.getWritePointer (0); float* sR = stageBuf.getWritePointer (1);
+    for (int i = 0; i < n; ++i) { sL[i] = buffer.getSample (0, i); sR[i] = nCh > 1 ? buffer.getSample (1, i) : sL[i]; }
+    const bool tpOn = tpParam == nullptr || tpParam->load() > 0.5f;
+    outStage.process (sL, sR, n, tpOn, false);
+    // neutral path through the same limiter (latency-aligned, bit-exact while the limiter is idle)
+    float* nL = limDry[0].data(); float* nR = limDry[1].data();
+    for (int i = 0; i < n; ++i) { nL[i] = dryIn[0][(size_t) i]; nR[i] = dryIn[nCh > 1 ? 1 : 0][(size_t) i]; }
+    neutralLim.process (nL, nR, n, tpOn);
+
+    const bool byp = hostBypassed || (bypassParam != nullptr && bypassParam->get());
+    if (! fadePrimed) { wireG = dryTrace[0] >= 0.999999 ? 1.0f : 0.0f; byG = byp ? 1.0f : 0.0f; fadePrimed = true; }
+    auto ramp = [this] (float& g, float target)
+    {
+        if (g < target) g = juce::jmin (target, g + fadeStep); else if (g > target) g = juce::jmax (target, g - fadeStep);
+        return 0.5f - 0.5f * std::cos (juce::MathConstants<float>::pi * g);
+    };
+    for (int i = 0; i < n; ++i)
+    {
+        const float w = ramp (wireG, dryTrace[(size_t) i] >= 0.999999 ? 1.0f : 0.0f);
+        const float b = ramp (byG, byp ? 1.0f : 0.0f);
+        for (int c = 0; c < nCh; ++c)
+        {
+            const float st = c == 0 ? sL[i] : sR[i];
+            const float dd = dryDel[c][(size_t) i];
+            // true wire (neutral / mix 0 / shift off): latency-aligned dry through the TP limiter while the plugin is active
+            const float nd = c == 0 ? nL[i] : nR[i];
+            float y;
+            if (w >= 1.0f) y = nd;
+            else y = st + w * (nd - st);
+            if (b >= 1.0f) y = dd;                                   // host bypass: bit-exact latency-aligned dry
+            else if (b > 0.0f) y = y + b * (dd - y);
+            if (! std::isfinite (y)) y = 0.0f;
+            buffer.setSample (c, i, y);
+        }
+    }
+    // mono output of a stereo stage: nothing else to do; channels above stereo were cleared above
 }
 
 juce::AudioProcessorEditor* DriftProcessor::createEditor() { return new DriftEditor (*this); }

@@ -263,6 +263,13 @@ void DriftPanel::Look::drawToggleButton (juce::Graphics& g, juce::ToggleButton& 
 void DriftPanel::Look::drawButtonBackground (juce::Graphics& g, juce::Button& b, const juce::Colour& c, bool highlighted, bool down)
 {
     auto r = b.getLocalBounds().toFloat().reduced (0.5f);
+    if (b.getButtonText() == "TP LIMIT -1 dBTP")   // 1.2.0: lit when the true-peak limiter is on
+    {
+        const bool on = b.getToggleState();
+        g.setColour (on ? kPri.withAlpha (highlighted ? 0.28f : 0.18f) : kTrack); g.fillRoundedRectangle (r, 3.0f);
+        g.setColour (on ? kPri.withAlpha (0.9f) : kDim.withAlpha (highlighted ? 0.9f : 0.55f)); g.drawRoundedRectangle (r, 3.0f, 1.0f);
+        return;
+    }
     g.setColour (c.brighter (down ? 0.4f : highlighted ? 0.2f : 0.0f)); g.fillRoundedRectangle (r, 3.0f);
     g.setColour (kPri.withAlpha (0.55f)); g.drawRoundedRectangle (r, 3.0f, 1.0f);
 }
@@ -456,7 +463,7 @@ void SpectrumView::paint (juce::Graphics& g)
         const bool left = x + 70.0f > x1;
         const float tw = textWidth (uiFont (10.5f, true), t) + 8.0f;
         const juce::Rectangle<float> chip (left ? x - 9.0f - tw : x + 9.0f, grip.getCentreY() - 8.0f, tw, 16.0f);
-        g.setColour (juce::Colour (0xe60a110d)); g.fillRoundedRectangle (chip, 3.0f);
+        g.setColour (juce::Colour (0xe60e0e0e)); g.fillRoundedRectangle (chip, 3.0f);
         g.setColour (kSec.withAlpha (0.6f)); g.drawRoundedRectangle (chip, 3.0f, 1.0f);
         g.setColour (kSec); g.drawText (t, chip, juce::Justification::centred, false);
     }
@@ -573,6 +580,13 @@ DriftPanel::DriftPanel (DriftProcessor& p, juce::AudioProcessorEditor& o) : proc
         b->setLookAndFeel (&look); addAndMakeVisible (*b);
         b->setWantsKeyboardFocus (false); b->setMouseClickGrabsKeyboardFocus (false);
     }
+    {   // 1.2.0
+        tpBtn.setLookAndFeel (&look); addAndMakeVisible (tpBtn);
+        tpBtn.setWantsKeyboardFocus (false); tpBtn.setMouseClickGrabsKeyboardFocus (false);
+        tpBtn.setClickingTogglesState (true);
+        tpBtn.setTooltip ("True-peak output limiter: keeps the output at or under -1 dBTP");
+        tpAtt = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment> (proc.apvts, "tplimit", tpBtn);
+    }
     undoBtn.onClick = [this] { proc.undoManager.undo(); };
     redoBtn.onClick = [this] { proc.undoManager.redo(); };
 
@@ -625,6 +639,7 @@ DriftPanel::~DriftPanel()
     for (auto* t : { &lowBand, &highBand, &soloLow, &soloMid, &soloHigh, &eco }) { t->button.setLookAndFeel (nullptr); t->label.setLookAndFeel (nullptr); }
     for (auto* s : { &shiftSec, &wideSec, &keySec }) { s->power.setLookAndFeel (nullptr); s->label.setLookAndFeel (nullptr); }
     undoBtn.setLookAndFeel (nullptr); redoBtn.setLookAndFeel (nullptr);
+    tpBtn.setLookAndFeel (nullptr);
     banner.setLookAndFeel (nullptr);
     presetBar.setLookAndFeel (nullptr);
 }
@@ -898,9 +913,10 @@ void DriftPanel::resized()
         sec->power.setBounds (a.getRight() - 50, a.getY() + 4, 42, 16);
         sec->label.setBounds (a.getRight() - 50 - 58, a.getY() + 4, 54, 16);
     }
-    undoBtn.setBounds (352, 12, 56, 24); redoBtn.setBounds (412, 12, 56, 24);
+    undoBtn.setBounds (352, 12, 52, 24); redoBtn.setBounds (408, 12, 52, 24);
+    tpBtn.setBounds (466, 12, 118, 24);   // 1.2.0: between UNDO / REDO and the preset bar
     banner.setBounds (W - 12 - 392, 9, 392, 28);
-    presetBar.setBounds (W - 12 - 390, 10, 390, 26);
+    presetBar.setBounds (592, 10, W - 12 - 592, 26);   // 1.2.0: starts right of the TP LIMIT toggle
     presetMenu.setBounds (getLocalBounds());
     popup.setBounds (getLocalBounds());
 }
