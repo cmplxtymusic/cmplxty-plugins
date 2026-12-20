@@ -20,7 +20,7 @@ const std::vector<mt::FactoryPreset>& mt::factoryPresets()
         { "Plucky Guitar",       { { "width", 1.3f }, { "monoBass", 90 }, { "attack", 0.4f }, { "sustain", -0.3f }, { "ceiling", -1.0f } } },
         { "Vocal Width",         { { "width", 1.25f }, { "monoBass", 150 }, { "attack", 0.15f }, { "ceiling", -1.0f }, { "release", 120 } } },
         { "Bass Bus",            { { "width", 0.6f }, { "monoBass", 300 }, { "attack", 0.3f }, { "sustain", 0.2f }, { "drive", 2 }, { "ceiling", -1.0f } } },
-        { "Brickwall Smash",     { { "wOn", 0 }, { "attack", 0.3f }, { "drive", 14 }, { "ceiling", -0.3f }, { "release", 25 }, { "gain", -1 } } },
+        { "Brickwall Smash",     { { "wOn", 0 }, { "attack", 0.3f }, { "drive", 14 }, { "ceiling", -1.0f }, { "release", 25 }, { "gain", -1 } } },
         { "Super Wide Synth",    { { "width", 2.0f }, { "monoBass", 200 }, { "tOn", 0 }, { "drive", 1 }, { "ceiling", -1.0f } } },
         { "Soft Glue",           { { "width", 1.05f }, { "monoBass", 80 }, { "attack", -0.15f }, { "sustain", 0.15f }, { "speed", 2 }, { "drive", 2 }, { "ceiling", -1.0f }, { "release", 300 } } },
     };

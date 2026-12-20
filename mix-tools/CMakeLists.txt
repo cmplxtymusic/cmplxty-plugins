@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(MixTools VERSION 1.0.1 LANGUAGES C CXX)
+project(MixTools VERSION 1.1.0 LANGUAGES C CXX)
 # Linux builds are for the tests only; the box sysroot has no libxi headers and plug-ins don't need XInput2 touch / pen input
 if(UNIX AND NOT APPLE)
     add_compile_definitions(JUCE_USE_XINPUT=0)
@@ -83,3 +83,12 @@ target_link_libraries(MixToolsScreenshot PRIVATE MTAssets juce::juce_audio_utils
 target_compile_definitions(MixToolsScreenshot PUBLIC JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_MODAL_LOOPS_PERMITTED=1
     JUCE_STANDALONE_APPLICATION=0 MT_VERSION_STRING="${PROJECT_VERSION}")
 set_target_properties(MixToolsScreenshot PROPERTIES EXCLUDE_FROM_ALL TRUE)
+
+# Offline renderer for verification packs (not part of the default / CI build): MixToolsRender in.wav out.wav [--set id=v ...]
+juce_add_console_app(MixToolsRender PRODUCT_NAME "MixToolsRender")
+target_sources(MixToolsRender PRIVATE test/render.cpp src/PluginProcessor.cpp src/PluginEditor.cpp src/Layout.cpp src/Presets.cpp)
+target_include_directories(MixToolsRender PRIVATE src)
+target_link_libraries(MixToolsRender PRIVATE MTAssets juce::juce_audio_utils juce::juce_recommended_config_flags)
+target_compile_definitions(MixToolsRender PUBLIC JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_MODAL_LOOPS_PERMITTED=1
+    JUCE_STANDALONE_APPLICATION=0 MT_VERSION_STRING="${PROJECT_VERSION}")
+set_target_properties(MixToolsRender PROPERTIES EXCLUDE_FROM_ALL TRUE)

@@ -20,7 +20,7 @@ public:
     bool isBusesLayoutSupported (const BusesLayout&) const override;
     void processBlock (juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
     // host bypass: a real parameter with a short, latency-matched crossfade (no click, no timing jump)
-    void processBlockBypassed (juce::AudioBuffer<float>& b, juce::MidiBuffer& m) override { processBlock (b, m); }
+    void processBlockBypassed (juce::AudioBuffer<float>& b, juce::MidiBuffer& m) override { hostBypassed = true; processBlock (b, m); hostBypassed = false; }
     juce::AudioProcessorParameter* getBypassParameter() const override { return bypassParam; }
 
     juce::AudioProcessorEditor* createEditor() override;
@@ -54,6 +54,7 @@ private:
     std::atomic<float> *pOrder, *pWOn, *pWidth, *pMono, *pTOn, *pAtt, *pSus, *pSpeed, *pLOn, *pDrive, *pCeil, *pRel, *pGain;
     juce::AudioParameterBool* bypassParam = nullptr;
     cmx::SmoothBypass bypass;
+    bool hostBypassed = false;   // 1.1.0: set while the host calls processBlockBypassed
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (MixToolsProcessor)
 };
