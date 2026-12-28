@@ -189,6 +189,8 @@ private:
     std::vector<std::unique_ptr<Tog>> togs;
     std::vector<std::unique_ptr<Section>> sections;
     juce::TextButton undoBtn { "UNDO" }, redoBtn { "REDO" };
+    juce::TextButton tpBtn { "TP LIMIT -1 dBTP" };
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> tpAtt;
     juce::Rectangle<int> footerArea;
     drui::PopupOverlay popup;
     drui::UpdateBanner banner;

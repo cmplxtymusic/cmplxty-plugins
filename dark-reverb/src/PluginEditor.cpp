@@ -263,6 +263,13 @@ void Panel::Look::drawToggleButton (juce::Graphics& g, juce::ToggleButton& b, bo
 void Panel::Look::drawButtonBackground (juce::Graphics& g, juce::Button& b, const juce::Colour& c, bool highlighted, bool down)
 {
     auto r = b.getLocalBounds().toFloat().reduced (0.5f);
+    if (b.getButtonText() == "TP LIMIT -1 dBTP")
+    {
+        const bool on = b.getToggleState();
+        g.setColour (on ? kPri.withAlpha (highlighted ? 0.28f : 0.18f) : kTrack); g.fillRoundedRectangle (r, 3.0f);
+        g.setColour (on ? kPri.withAlpha (0.9f) : kDim.withAlpha (highlighted ? 0.9f : 0.55f)); g.drawRoundedRectangle (r, 3.0f, 1.0f);
+        return;
+    }
     g.setColour (c.brighter (down ? 0.4f : highlighted ? 0.2f : 0.0f)); g.fillRoundedRectangle (r, 3.0f);
     g.setColour (kPri.withAlpha (0.55f)); g.drawRoundedRectangle (r, 3.0f, 1.0f);
 }
@@ -377,6 +384,11 @@ Panel::Panel (DarkReverbProcessor& p, juce::AudioProcessorEditor& o) : proc (p),
         b->setWantsKeyboardFocus (false); b->setMouseClickGrabsKeyboardFocus (false);
     }
     undoBtn.onClick = [this] { proc.undoManager.undo(); };
+    tpBtn.setLookAndFeel (&look); addAndMakeVisible (tpBtn);
+    tpBtn.setWantsKeyboardFocus (false); tpBtn.setMouseClickGrabsKeyboardFocus (false);
+    tpBtn.setClickingTogglesState (true);
+    tpBtn.setTooltip ("True-peak output limiter: keeps the output at or under -1 dBTP");
+    tpAtt = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment> (proc.apvts, "tplimit", tpBtn);
     redoBtn.onClick = [this] { proc.undoManager.redo(); };
 
     addChildComponent (banner);
@@ -426,6 +438,7 @@ Panel::~Panel()
     for (auto& t : togs) { t->button.setLookAndFeel (nullptr); t->label.setLookAndFeel (nullptr); }
     for (auto& s : sections) { s->power.setLookAndFeel (nullptr); s->label.setLookAndFeel (nullptr); }
     undoBtn.setLookAndFeel (nullptr); redoBtn.setLookAndFeel (nullptr);
+    tpBtn.setLookAndFeel (nullptr);
     banner.setLookAndFeel (nullptr);
     presetBar.setLookAndFeel (nullptr);
 }
@@ -689,6 +702,7 @@ void Panel::resized()
     }
     undoBtn.setBounds (W - 128, 12, 56, 24); redoBtn.setBounds (W - 68, 12, 56, 24);
     banner.setBounds (W - 136 - 392, 9, 392, 28);
+    tpBtn.setBounds (276, 10, 122, 26);
     presetBar.setBounds (W - 136 - 360, 10, 352, 26);
     presetMenu.setBounds (getLocalBounds());
     popup.setBounds (getLocalBounds());

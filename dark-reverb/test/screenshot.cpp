@@ -44,7 +44,7 @@ int procTests()
         auto y = runProc (proc, burst, 2);
         check (rmsOf (y, 48000) > 0.01, "reverb tail continues after the input stops");
         check (proc.wetLevel() > 0.0005f, "wet meter moves");
-        check (std::fabs (proc.getTailLengthSeconds() - (4.0 * 1.5 + 0.02)) < 0.01, "tail length follows decay");
+        check (std::fabs (proc.getTailLengthSeconds() - (4.0 * 4.0 + 0.02 + 8.0)) < 0.01, "tail length follows decay");
         set (proc, "decay", 0.5f); runProc (proc, std::vector<float> (48000 * 2, 0.0f), 2);
         auto z = runProc (proc, std::vector<float> (48000, 0.0f), 2);
         check (rmsOf (z, 0) < 1e-4, "decay parameter reaches the engine (short tail dies away)");
@@ -76,8 +76,11 @@ int procTests()
     {   // mix 0 = dry
         DarkReverbProcessor proc; proc.setRateAndBufferSizeDetails (sr, bs); proc.prepareToPlay (sr, bs);
         set (proc, "mix", 0.0f);
-        auto y = runProc (proc, x, 2); double d = 0; for (size_t i = 24000; i < y.size(); ++i) d = std::max (d, (double) std::fabs (y[i] - x[i]));
-        check (d < 1e-5, "mix 0 = dry signal");
+        auto y = runProc (proc, x, 2); const int lat = proc.getLatencySamples(); double d = 0;
+        for (size_t i = 24000; i < y.size(); ++i) d = std::max (d, (double) std::fabs (y[i] - x[i - (size_t) lat]));
+        std::printf ("    reported latency %d samples\n", lat);
+        check (lat == 48, "reported latency is the constant 48-sample look-ahead");
+        check (d < 1e-5, "mix 0 = dry signal, delayed by the reported latency");
     }
     {   // state
         DarkReverbProcessor a; set (a, "decay", 12.0f); set (a, "shimPitch", 2); set (a, "dark", 2000.0f); set (a, "shimOn", 1); a.uiWidth = 1080; a.uiHeight = 672;

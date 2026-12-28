@@ -4,9 +4,10 @@
 #include "PresetKit.h"
 #include "UpdateCheck.h"
 #include "ReverbDSP.h"
+#include "OutputStage.h"
 
 // CMPLXTY Dark Reverb: a big, dark, metallic reverb (8-line feedback delay network) with a pitch-shifted shimmer loop
-// and an infinite freeze. Zero latency.
+// and an infinite freeze. 1.1.0: constant 1 ms look-ahead from the true-peak output stage.
 class DarkReverbProcessor final : public juce::AudioProcessor
 {
 public:
@@ -21,7 +22,12 @@ public:
     bool isBusesLayoutSupported (const BusesLayout&) const override;
     void processBlock (juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
     // host bypass: a real parameter with a short, latency-matched crossfade (no click, no timing jump)
-    void processBlockBypassed (juce::AudioBuffer<float>& b, juce::MidiBuffer& m) override { processBlock (b, m); }
+    void processBlockBypassed (juce::AudioBuffer<float>& b, juce::MidiBuffer& m) override
+    {
+        hostBypassed = true;
+        processBlock (b, m);
+        hostBypassed = false;
+    }
     juce::AudioProcessorParameter* getBypassParameter() const override { return bypassParam; }
 
     juce::AudioProcessorEditor* createEditor() override;
@@ -51,7 +57,16 @@ public:
 
 private:
     dr::dsp::Engine engine;
-    std::atomic<float> *pPre, *pSize, *pDecay, *pDiff, *pDark, *pLow, *pMetal, *pMod, *pShOn, *pShP, *pShAmt, *pFreeze, *pWidth, *pMix, *pGain;
+    dr::out::OutputStage outStage;
+    dr::out::NeutralLimiter neutralLim;
+    std::atomic<float> *pPre, *pSize, *pDecay, *pDiff, *pDark, *pLow, *pMetal, *pMod, *pShOn, *pShP, *pShAmt, *pFreeze, *pWidth, *pMix, *pGain, *pTp;
+    std::vector<float> dryIn[2], procL, procR, neutL, neutR;
+    std::vector<std::vector<float>> dRing;
+    int dW = 0, lat = 48;
+    float wireG = 0.0f, fadeStep = 0.002f;
+    bool fadePrimed = false;
+    bool hostBypassed = false;
+    double dcX[2] {}, dcY[2] {}, dcR = 0.9993;
     juce::AudioParameterBool* bypassParam = nullptr;
     cmx::SmoothBypass bypass;
 

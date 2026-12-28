@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(DarkReverb VERSION 1.0.3 LANGUAGES C CXX)
+project(DarkReverb VERSION 1.1.0 LANGUAGES C CXX)
 # Linux builds are for the tests only; the box sysroot has no libxi headers
 if(UNIX AND NOT APPLE)
     add_compile_definitions(JUCE_USE_XINPUT=0)
@@ -83,3 +83,12 @@ target_link_libraries(DarkReverbScreenshot PRIVATE DRAssets juce::juce_audio_uti
 target_compile_definitions(DarkReverbScreenshot PUBLIC JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_MODAL_LOOPS_PERMITTED=1
     JUCE_STANDALONE_APPLICATION=0 DR_VERSION_STRING="${PROJECT_VERSION}")
 set_target_properties(DarkReverbScreenshot PROPERTIES EXCLUDE_FROM_ALL TRUE)
+
+# Offline renderer for verification packs: DarkReverbRender in.wav out.wav [--set id=v ...] [--preset N|name] ...
+juce_add_console_app(DarkReverbRender PRODUCT_NAME "DarkReverbRender")
+target_sources(DarkReverbRender PRIVATE test/render.cpp src/PluginProcessor.cpp src/PluginEditor.cpp src/Layout.cpp src/Presets.cpp)
+target_include_directories(DarkReverbRender PRIVATE src)
+target_link_libraries(DarkReverbRender PRIVATE DRAssets juce::juce_audio_utils juce::juce_recommended_config_flags)
+target_compile_definitions(DarkReverbRender PUBLIC JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_MODAL_LOOPS_PERMITTED=1
+    JUCE_STANDALONE_APPLICATION=0 DR_VERSION_STRING="${PROJECT_VERSION}")
+set_target_properties(DarkReverbRender PROPERTIES EXCLUDE_FROM_ALL TRUE)

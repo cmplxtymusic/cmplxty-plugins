@@ -19,9 +19,11 @@ struct Params
     float darkHz = 3500.0f, lowCutHz = 150.0f, metal = 0.25f, mod = 0.3f;
     bool shimOn = false; float shimSemis = 12.0f, shimAmt = 0.3f;
     bool freeze = false; float width = 1.0f, mix = 0.35f, gainDb = 0.0f;
+    bool tpLimit = true;
 };
 
 inline float sanitize (float x) noexcept { return std::isfinite (x) ? std::clamp (x, -4.0f, 4.0f) : 0.0f; }
+inline float finiteOnly (float x) noexcept { return (std::isfinite (x) && std::fabs (x) < 1.0e6f) ? x : 0.0f; }
 
 // power-of-two circular delay with fractional (linear) reads
 struct Delay
@@ -65,6 +67,36 @@ struct OnePole
     static float coef (float hz, double fs) { return (float) (1.0 - std::exp (-2.0 * kPi * hz / fs)); }
 };
 
+
+// 4th-order Butterworth low-pass (two biquads), used as the shimmer Nyquist guard
+struct Biquad
+{
+    double b0 = 1, b1 = 0, b2 = 0, a1 = 0, a2 = 0, z1 = 0, z2 = 0;
+    void reset() { z1 = z2 = 0; }
+    void lowpass (double hz, double fs, double q) noexcept
+    {
+        hz = std::clamp (hz, 200.0, 0.45 * fs);
+        const double w0 = 2.0 * kPi * hz / fs, cw = std::cos (w0), sw = std::sin (w0), alpha = sw / (2.0 * q);
+        const double a0 = 1.0 + alpha;
+        b0 = (1.0 - cw) * 0.5 / a0; b1 = (1.0 - cw) / a0; b2 = b0;
+        a1 = -2.0 * cw / a0; a2 = (1.0 - alpha) / a0;
+    }
+    float process (float x) noexcept
+    {
+        const double y = b0 * x + z1;
+        z1 = b1 * x - a1 * y + z2;
+        z2 = b2 * x - a2 * y;
+        return (float) y;
+    }
+};
+struct Lp4
+{
+    Biquad s1, s2;
+    void reset() { s1.reset(); s2.reset(); }
+    void set (double hz, double fs) { s1.lowpass (hz, fs, 0.541196100146197); s2.lowpass (hz, fs, 1.306562964876377); }
+    float process (float x) noexcept { return s2.process (s1.process (x)); }
+};
+
 // granular two-head pitch shifter with a fixed ratio (used inside the shimmer loop, so a little latency does not matter)
 struct GrainShifter
 {
@@ -89,6 +121,8 @@ public:
     std::atomic<float> inLevel { 0 }, wetLevel { 0 }, freezeAmt { 0 };
 
     void setParams (const Params& np) noexcept { p = np; dirty = true; }
+    float mixAmount() const noexcept { return mixS; }
+    float mixTarget() const noexcept { return p.mix; }
 
     void prepare (double sampleRate, int numChannels)
     {
@@ -99,7 +133,7 @@ public:
             static const float apMs[4] = { 4.7f, 3.6f, 12.7f, 9.3f };
             for (int i = 0; i < 4; ++i) diff[c][i].prepare ((int) std::round (apMs[i] * (1.0f + 0.13f * c) * 1e-3 * fs));
             comb[c].prepare ((int) (0.02 * fs)); combLen[c] = (float) ((c == 0 ? 3.3 : 4.7) * 1e-3 * fs); combZ[c] = 0;
-            shift[c].prepare (fs); hpZ[c] = 0; shimFb[c] = 0; shimEnv[c] = 0;
+            shift[c].prepare (fs); hpZ[c] = 0; shimFb[c] = 0; shimEnv[c] = 0; shimPre[c].set (9000.0, fs); shimPost[c].set (15000.0, fs); shimPre[c].reset(); shimPost[c].reset();
         }
         static const float lineMs[kLines] = { 37.1f, 41.3f, 47.9f, 53.3f, 59.9f, 67.1f, 73.7f, 79.3f };
         static const float metMs[kLines] = { 2.1f, 2.9f, 3.7f, 4.3f, 5.3f, 6.1f, 6.7f, 7.9f };
@@ -112,6 +146,9 @@ public:
             damp[i].z = 0; lfoPh[i] = (float) i / kLines; lfoInc[i] = (float) (lfoHz[i] / fs);
         }
         sizeS = sizeScale (p.size); gate = p.freeze ? 0.0f : 1.0f; frz = p.freeze ? 1.0f : 0.0f;
+        preS = (float) (std::clamp (p.preDelayMs, 0.0f, 500.0f) * 1e-3 * fs);
+        shimOnS = (p.shimOn && p.shimAmt > 0.0f) ? 1.0f : 0.0f;
+        shimRatioS = std::pow (2.0f, std::clamp (p.shimSemis, -24.0f, 24.0f) / 12.0f);
         mixS = p.mix; gainS = dbToGain (p.gainDb); widthS = p.width;
         dirty = true; update();
     }
@@ -119,7 +156,7 @@ public:
     void reset()
     {
         for (auto& d : pre) d.clear();
-        for (int c = 0; c < 2; ++c) { for (auto& a : diff[c]) a.d.clear(); comb[c].clear(); combZ[c] = 0; shift[c].clear(); hpZ[c] = 0; shimFb[c] = 0; shimEnv[c] = 0; }
+        for (int c = 0; c < 2; ++c) { for (auto& a : diff[c]) a.d.clear(); comb[c].clear(); combZ[c] = 0; shift[c].clear(); hpZ[c] = 0; shimFb[c] = 0; shimEnv[c] = 0; shimPre[c].reset(); shimPost[c].reset(); }
         for (int i = 0; i < kLines; ++i) { line[i].clear(); metAp[i].d.clear(); damp[i].z = 0; }
         for (auto& o : outLp) o.z = 0;
     }
@@ -145,6 +182,9 @@ public:
 
             // smoothed controls (per sample, so the result is block-size independent)
             sizeS += 0.0005f * (sizeTarget - sizeS);
+            preS += smPre * (preLen - preS);
+            shimOnS += smSw * ((shimOn ? 1.0f : 0.0f) - shimOnS);
+            shimRatioS += smSw * (shimRatio - shimRatioS);
             gate += smF * ((p.freeze ? 0.0f : 1.0f) - gate);
             frz += sm * ((p.freeze ? 1.0f : 0.0f) - frz);
             mixS += sm * (p.mix - mixS); gainS += sm * (gainTarget - gainS); widthS += sm * (p.width - widthS);
@@ -155,7 +195,7 @@ public:
             {
                 hpZ[c] += hpA * (in[c] - hpZ[c]);
                 pre[c].push ((in[c] - hpZ[c]) * gate + shimFb[c]);
-                float v = pre[c].frac (preLen);
+                float v = pre[c].frac (preS);
                 const float cv = comb[c].frac (combLen[c]);
                 combZ[c] += 0.8f * (cv - combZ[c]);
                 const float u = v + combG * combZ[c];
@@ -197,7 +237,13 @@ public:
             for (int c = 0; c < 2; ++c)
             {
                 const float w = c == 0 ? wl : wr;
-                const float sh = shimOn ? shift[c].process (w, shimRatio) : 0.0f;
+                // Nyquist guard: keep content that would land above ~18 kHz after the upward shift out of the shifter,
+                // then a second 15 kHz guard after the shifter removes interpolation images and folded octaves.
+                const float ratioUp = std::max (1.0f, shimRatioS);
+                const float cut = (float) std::min (18000.0, 0.38 * fs / (double) ratioUp);
+                shimPre[c].set (cut, fs);
+                const float guarded = shimPre[c].process (w);
+                const float sh = shimPost[c].process (shift[c].process (guarded, shimRatioS)) * shimOnS;
                 const float v = sh * shimGain * (1.0f - frz);
                 const float a = std::fabs (v);
                 shimEnv[c] += (a > shimEnv[c] ? envAtk : envRel) * (a - shimEnv[c]);
@@ -210,10 +256,10 @@ public:
             pkWet = std::max (pkWet, std::max (std::fabs (wl), std::fabs (wr)));
             if (nch > 1)
             {
-                ch[0][s] = safety ((in[0] * (1.0f - mixS) + wl * mixS) * gainS);
-                ch[1][s] = safety ((in[1] * (1.0f - mixS) + wr * mixS) * gainS);
+                ch[0][s] = finiteOnly ((in[0] * (1.0f - mixS) + wl * mixS) * gainS);
+                ch[1][s] = finiteOnly ((in[1] * (1.0f - mixS) + wr * mixS) * gainS);
             }
-            else ch[0][s] = safety ((in[0] * (1.0f - mixS) + 0.5f * (wl + wr) * mixS) * gainS);
+            else ch[0][s] = finiteOnly ((in[0] * (1.0f - mixS) + 0.5f * (wl + wr) * mixS) * gainS);
         }
         inLevel.store (pkIn, std::memory_order_relaxed);
         wetLevel.store (pkWet, std::memory_order_relaxed);
@@ -230,6 +276,8 @@ private:
         sm = (float) (1.0 - std::exp (-1.0 / (0.03 * fs)));
         envAtk = (float) (1.0 - std::exp (-1.0 / (0.003 * fs))); envRel = (float) (1.0 - std::exp (-1.0 / (0.25 * fs)));
         smF = (float) (1.0 - std::exp (-1.0 / (0.004 * fs)));
+        smPre = (float) (1.0 - std::exp (-1.0 / (0.030 * fs)));
+        smSw = (float) (1.0 - std::exp (-1.0 / (0.010 * fs)));
         sizeTarget = sizeScale (p.size);
         const float T = std::clamp (p.decayS, 0.1f, 120.0f);
         float gsum = 0;
@@ -257,10 +305,11 @@ private:
 
     Params p; bool dirty = true; double fs = 48000.0; int nch = 2;
     std::array<Delay, 2> pre; Allpass diff[2][4]; Delay comb[2]; float combLen[2] {}, combZ[2] {}, combNorm = 1;
-    GrainShifter shift[2]; float hpZ[2] {}, shimFb[2] {}, shimEnv[2] {}, envAtk = 0.004f, envRel = 0.0001f;
+    GrainShifter shift[2]; Lp4 shimPre[2], shimPost[2]; float hpZ[2] {}, shimFb[2] {}, shimEnv[2] {}, envAtk = 0.004f, envRel = 0.0001f;
     Delay line[kLines]; Allpass metAp[kLines]; OnePole damp[kLines]; OnePole outLp[4]; float outA = 1;
     float baseLen[kLines] {}, gLine[kLines] {}, lfoPh[kLines] {}, lfoInc[kLines] {};
-    float sm = 0.001f, smF = 0.005f, sizeS = 1, sizeTarget = 1, gate = 1, frz = 0, mixS = 0, gainS = 1, gainTarget = 1, widthS = 1;
+    float sm = 0.001f, smF = 0.005f, smPre = 0.001f, smSw = 0.002f, sizeS = 1, sizeTarget = 1, gate = 1, frz = 0, mixS = 0, gainS = 1, gainTarget = 1, widthS = 1;
+    float preS = 0, shimOnS = 0, shimRatioS = 2;
     float wetScale = 0.3f, preLen = 0, hpA = 0, dampA = 1, diffG = 0, metalG = 0, combG = 0, combMix = 0, modDepth = 0;
     bool shimOn = false; float shimRatio = 2, shimGain = 0;
 };
