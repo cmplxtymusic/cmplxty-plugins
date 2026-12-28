@@ -4,6 +4,8 @@
 #include "PresetKit.h"
 #include "UpdateCheck.h"
 #include "SmoothBypass.h"
+#include "OutputStage.h"
+#include <vector>
 
 class GrowlProcessor final : public juce::AudioProcessor
 {
@@ -16,7 +18,12 @@ public:
     bool isBusesLayoutSupported (const BusesLayout&) const override;
     void processBlock (juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
     // host bypass: a real parameter with a short, latency-matched crossfade (no click, no timing jump)
-    void processBlockBypassed (juce::AudioBuffer<float>& b, juce::MidiBuffer& m) override { processBlock (b, m); }
+    void processBlockBypassed (juce::AudioBuffer<float>& b, juce::MidiBuffer& m) override
+    {
+        hostBypassed = true;
+        processBlock (b, m);
+        hostBypassed = false;
+    }
     juce::AudioProcessorParameter* getBypassParameter() const override { return bypassParam; }
 
     juce::AudioProcessorEditor* createEditor() override;
@@ -24,7 +31,7 @@ public:
 
     const juce::String getName() const override { return "CMPLXTY Growl"; }
     bool acceptsMidi() const override { return false; }
-    int getLatencySamples() const { return gw::kLatency; }
+    int getLatencySamples() const { return latency; }   // 1.2.0: engine 37 + constant 1 ms look-ahead (85 at 48 kHz)
     bool producesMidi() const override { return false; }
     double getTailLengthSeconds() const override { return 0.25; }   // formant resonators / filters ring briefly
 
@@ -55,6 +62,19 @@ private:
                            *postOn, *postType, *postCut, *postRes, *mix, *outGain, *limiter, *gainMatch;
     } P {};
     bool firstBlock = true;
+    bool hostBypassed = false;
+    // 1.2.0 output stage
+    gw::out::OutputStage outStage;
+    gw::out::NeutralLimiter neutralLim;
+    int latency = gw::kLatency;
+    std::vector<float> procL, procR, neutL, neutR;
+    // 1.2.0: raw input delayed by the full latency, for the neutral (mix 0) path (no engine safety limiter, so +6 dBFS passes)
+    std::vector<float> dryL, dryR, dryRingL, dryRingR;
+    int dryW = 0;
+    float wireG = 0.0f, fadeStep = 0.002f;
+    bool fadePrimed = false;
+    std::atomic<float>* pTp = nullptr;
+    std::atomic<float>* pMix = nullptr;
     juce::AudioParameterBool* bypassParam = nullptr;
     cmx::SmoothBypass bypass;
 

@@ -190,6 +190,8 @@ private:
     KnobBox inGain, xover, subLevel, drive, bias, vowel, shift, focus, fAmt, lfoDepth, postCut, postRes, mix, outGain;
     Combo satType, os, lfoRate, lfoShape, postType;
     Tog subMono, limiter, gainMatch;
+    juce::TextButton tpBtn { "TP LIMIT -1 dBTP" };   // 1.2.0 header toggle, default on
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> tpAtt;
     Section driveSec, formSec, postSec;
     gwui::VowelView vowelView { proc };
     juce::Rectangle<int> inArea, driveArea, formArea, lfoArea, postArea, outArea, footerArea;

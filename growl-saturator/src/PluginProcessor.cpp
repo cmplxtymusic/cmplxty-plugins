@@ -80,6 +80,7 @@ APVTS::ParameterLayout GrowlProcessor::createLayout()
     toggle ("limiter", "Safety Limiter", true);
     toggle ("gainmatch", "Gain Match", true);
     toggle ("bypass", "Bypass", false);
+    toggle ("tplimit", "TP Limit -1 dBTP", true);   // 1.2.0: true-peak output ceiling, default on
     return { p.begin(), p.end() };
 }
 
@@ -95,7 +96,10 @@ GrowlProcessor::GrowlProcessor()
           g ("postOn"), g ("postType"), g ("postCut"), g ("postRes"), g ("mix"), g ("outGain"), g ("limiter"), g ("gainmatch") };
     bypassParam = dynamic_cast<juce::AudioParameterBool*> (apvts.getParameter ("bypass"));
     presets.keepIds.addIfNotAlreadyThere ("bypass");
-    setLatencySamples (gw::kLatency);
+    presets.keepIds.addIfNotAlreadyThere ("tplimit");   // performance switch: presets never change the ceiling
+    pTp = apvts.getRawParameterValue ("tplimit");
+    pMix = apvts.getRawParameterValue ("mix");
+    setLatencySamples (latency);
 }
 
 bool GrowlProcessor::isBusesLayoutSupported (const BusesLayout& l) const
@@ -107,9 +111,21 @@ bool GrowlProcessor::isBusesLayoutSupported (const BusesLayout& l) const
 
 void GrowlProcessor::prepareToPlay (double sr, int block)
 {
-    engine.prepare (sr, block, juce::jmax (1, getMainBusNumOutputChannels()));
-    setLatencySamples (gw::kLatency);
-    bypass.prepare (sr, block, juce::jmax (1, getMainBusNumOutputChannels()), gw::kLatency);
+    const double rate = sr > 0 ? sr : 48000.0;
+    const int mb = juce::jmax (block, 64);
+    engine.prepare (rate, mb, juce::jmax (1, getMainBusNumOutputChannels()));
+    outStage.prepare (rate);
+    neutralLim.prepare (rate);
+    latency = gw::kLatency + outStage.latency();
+    procL.assign ((size_t) mb, 0.0f); procR.assign ((size_t) mb, 0.0f);
+    neutL.assign ((size_t) mb, 0.0f); neutR.assign ((size_t) mb, 0.0f);
+    for (auto* v : { &dryL, &dryR }) v->assign ((size_t) mb, 0.0f);
+    dryRingL.assign ((size_t) latency + 1, 0.0f); dryRingR.assign ((size_t) latency + 1, 0.0f);
+    dryW = 0;
+    fadePrimed = false;
+    fadeStep = (float) (1.0 / juce::jmax (1.0, 0.010 * rate));
+    setLatencySamples (latency);
+    bypass.prepare (rate, mb, juce::jmax (1, getMainBusNumOutputChannels()), latency);
     firstBlock = true;
 }
 
@@ -130,7 +146,12 @@ void GrowlProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiB
     p.postOn = on (P.postOn); p.postType = (int) P.postType->load(); p.postCutHz = P.postCut->load(); p.postRes = P.postRes->load();
     p.mix = P.mix->load(); p.outGainDb = P.outGain->load(); p.limiter = on (P.limiter); p.gainMatch = on (P.gainMatch);
     engine.setParams (p);
-    if (firstBlock) { engine.snapSmoothers(); bypass.snap (bypassParam->get()); firstBlock = false; }
+    if (firstBlock)
+    {
+        engine.snapSmoothers();
+        bypass.snap (hostBypassed || (bypassParam != nullptr && bypassParam->get()));   // 1.2.0: a stream that starts bypassed stays dry from sample 0
+        firstBlock = false;
+    }
 
     gw::Transport tp;
     if (auto* ph = getPlayHead())
@@ -141,9 +162,77 @@ void GrowlProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiB
                 if (auto ppq = pos->getPpqPosition()) { tp.ppq = *ppq; tp.hasPpq = true; }
         }
 
+    if (n > (int) dryL.size()) { dryL.resize ((size_t) n); dryR.resize ((size_t) n); }
+    {
+        const int size = latency + 1;
+        for (int i = 0; i < n; ++i)
+        {
+            float l = buffer.getSample (0, i);
+            float r = nCh > 1 ? buffer.getSample (1, i) : l;
+            if (! std::isfinite (l) || std::fabs (l) > 1.0e6f) l = 0.0f;
+            if (! std::isfinite (r) || std::fabs (r) > 1.0e6f) r = 0.0f;
+            dryRingL[(size_t) dryW] = l; dryRingR[(size_t) dryW] = r;
+            int rp = dryW - gw::kLatency; if (rp < 0) rp += size;   // NeutralLimiter adds the look-ahead
+            dryL[(size_t) i] = dryRingL[(size_t) rp]; dryR[(size_t) i] = dryRingR[(size_t) rp];
+            if (++dryW == size) dryW = 0;
+        }
+    }
     bypass.pushDry (buffer);
     engine.process (buffer.getArrayOfWritePointers(), nCh, n, tp);
-    bypass.mix (buffer, bypassParam->get());
+
+    // ---- 1.2.0 output stage: constant 1 ms look-ahead, -1 dBTP limiter (TP LIMIT), DC blocking on the processed path.
+    if (n > (int) procL.size())
+    {
+        procL.resize ((size_t) n); procR.resize ((size_t) n);
+        neutL.resize ((size_t) n); neutR.resize ((size_t) n);
+    }
+    for (int i = 0; i < n; ++i)
+    {
+        float l = buffer.getSample (0, i);
+        float r = nCh > 1 ? buffer.getSample (1, i) : l;
+        if (! std::isfinite (l)) l = 0.0f;
+        if (! std::isfinite (r)) r = 0.0f;
+        procL[(size_t) i] = l;
+        procR[(size_t) i] = r;
+        neutL[(size_t) i] = dryL[(size_t) i];
+        neutR[(size_t) i] = dryR[(size_t) i];
+    }
+    const bool tpOn = pTp == nullptr || pTp->load() > 0.5f;
+    outStage.process (procL.data(), procR.data(), n, tpOn, false);
+    // Processed-path sample ceiling (TP off stress): transparent below 1.45 (+3.2 dBFS), asymptote 1.80 (+5.1 dBFS).
+    // The neutral (mix 0) path skips it and keeps +6 dBFS float headroom.
+    auto wetCeil = [] (float x) noexcept
+    {
+        if (! std::isfinite (x)) return 0.0f;
+        const float a = std::fabs (x);
+        constexpr float t = 1.45f, c = 1.80f;
+        if (a <= t) return x;
+        return std::copysign (t + (c - t) * std::tanh ((a - t) / (c - t)), x);
+    };
+    for (int i = 0; i < n; ++i)
+    {
+        procL[(size_t) i] = wetCeil (procL[(size_t) i]);
+        procR[(size_t) i] = wetCeil (procR[(size_t) i]);
+    }
+    neutralLim.process (neutL.data(), neutR.data(), n, tpOn);
+
+    const bool neutral = pMix != nullptr && pMix->load() <= 1.0e-6f;
+    if (! fadePrimed) { wireG = neutral ? 1.0f : 0.0f; fadePrimed = true; }
+    for (int i = 0; i < n; ++i)
+    {
+        const float target = neutral ? 1.0f : 0.0f;
+        if (wireG < target) wireG = juce::jmin (target, wireG + fadeStep);
+        else if (wireG > target) wireG = juce::jmax (target, wireG - fadeStep);
+        const float w = 0.5f - 0.5f * std::cos (juce::MathConstants<float>::pi * wireG);
+        float l = procL[(size_t) i], r = procR[(size_t) i];
+        if (w >= 1.0f) { l = neutL[(size_t) i]; r = neutR[(size_t) i]; }
+        else if (w > 0.0f) { l = l + w * (neutL[(size_t) i] - l); r = r + w * (neutR[(size_t) i] - r); }
+        if (! std::isfinite (l)) l = 0.0f;
+        if (! std::isfinite (r)) r = 0.0f;
+        buffer.setSample (0, i, l);
+        if (nCh > 1) buffer.setSample (1, i, r);
+    }
+    bypass.mix (buffer, hostBypassed || (bypassParam != nullptr && bypassParam->get()));
     vowelDisplay.store (engine.currentVowel(), std::memory_order_relaxed);
 }
 

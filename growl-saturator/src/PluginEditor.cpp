@@ -252,6 +252,13 @@ void GrowlEditor::Look::drawToggleButton (juce::Graphics& g, juce::ToggleButton&
 void GrowlEditor::Look::drawButtonBackground (juce::Graphics& g, juce::Button& b, const juce::Colour& c, bool highlighted, bool down)
 {
     auto r = b.getLocalBounds().toFloat().reduced (0.5f);
+    if (b.getButtonText() == "TP LIMIT -1 dBTP")
+    {
+        const bool on = b.getToggleState();
+        g.setColour (on ? kPri.withAlpha (highlighted ? 0.28f : 0.18f) : kTrack); g.fillRoundedRectangle (r, 3.0f);
+        g.setColour (on ? kPri.withAlpha (0.9f) : kDim.withAlpha (highlighted ? 0.9f : 0.55f)); g.drawRoundedRectangle (r, 3.0f, 1.0f);
+        return;
+    }
     g.setColour (c.brighter (down ? 0.4f : highlighted ? 0.2f : 0.0f)); g.fillRoundedRectangle (r, 3.0f);
     g.setColour (kPri.withAlpha (0.55f)); g.drawRoundedRectangle (r, 3.0f, 1.0f);
 }
@@ -413,6 +420,11 @@ GrowlEditor::GrowlEditor (GrowlProcessor& p) : AudioProcessorEditor (&p), proc (
     addCombo (postType, "postType", "FILTER");
     addTog (subMono, "subMono", "SUB MONO"); addTog (limiter, "limiter", "SAFETY LIMITER"); addTog (gainMatch, "gainmatch", "GAIN MATCH");
     addAndMakeVisible (vowelView);
+    tpBtn.setLookAndFeel (&look); addAndMakeVisible (tpBtn);
+    tpBtn.setWantsKeyboardFocus (false); tpBtn.setMouseClickGrabsKeyboardFocus (false);
+    tpBtn.setClickingTogglesState (true);
+    tpBtn.setTooltip ("True-peak output limiter: keeps the output at or under -1 dBTP");
+    tpAtt = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment> (proc.apvts, "tplimit", tpBtn);
 
     driveSec.members = { &drive.slider, &drive.label, &bias.slider, &bias.label, &satType.box, &satType.label, &os.box, &os.label };
     formSec.members  = { &vowel.slider, &vowel.label, &shift.slider, &shift.label, &focus.slider, &focus.label, &fAmt.slider, &fAmt.label,
@@ -475,6 +487,7 @@ GrowlEditor::~GrowlEditor()
     for (auto* t : { &subMono, &limiter, &gainMatch }) { t->button.setLookAndFeel (nullptr); t->label.setLookAndFeel (nullptr); }
     for (auto* s : { &driveSec, &formSec, &postSec }) s->power.setLookAndFeel (nullptr);
     banner.setLookAndFeel (nullptr);
+    tpBtn.setLookAndFeel (nullptr);
     presetBar.setLookAndFeel (nullptr);
 }
 
@@ -735,6 +748,7 @@ void GrowlEditor::resized()
     for (auto [sec, a] : { std::pair<Section*, juce::Rectangle<int>> { &driveSec, driveArea }, { &formSec, formArea }, { &postSec, postArea } })
         sec->power.setBounds (a.getRight() - 50, a.getY() + 4, 42, 16);
 
+    tpBtn.setBounds (356, 10, 126, 26);
     banner.setBounds (kBaseW - 12 - 392, 9, 392, 28);
     presetBar.setBounds (kBaseW - 12 - 330, 10, 330, 26);
     presetMenu.setBounds (baseBounds());

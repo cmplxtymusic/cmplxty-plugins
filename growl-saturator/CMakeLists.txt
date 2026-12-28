@@ -1,5 +1,6 @@
 cmake_minimum_required(VERSION 3.22)
-project(Growl VERSION 1.1.0 LANGUAGES C CXX)
+project(Growl VERSION 1.2.0 LANGUAGES C CXX)
+add_compile_definitions(NOMINMAX)
 # Linux builds are for the tests only; the box sysroot has no libxi headers
 if(UNIX AND NOT APPLE)
     add_compile_definitions(JUCE_USE_XINPUT=0)
@@ -81,3 +82,12 @@ target_link_libraries(GrowlScreenshot PRIVATE GWAssets juce::juce_audio_utils ju
 target_compile_definitions(GrowlScreenshot PUBLIC JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_MODAL_LOOPS_PERMITTED=1
     JUCE_STANDALONE_APPLICATION=0 GW_VERSION_STRING="${PROJECT_VERSION}")
 set_target_properties(GrowlScreenshot PROPERTIES EXCLUDE_FROM_ALL TRUE)
+
+# Offline renderer for verification packs: GrowlRender in.wav out.wav [--set id=v ...] [--preset N|name] ...
+juce_add_console_app(GrowlRender PRODUCT_NAME "GrowlRender")
+target_sources(GrowlRender PRIVATE test/render.cpp src/PluginProcessor.cpp src/PluginEditor.cpp src/Presets.cpp)
+target_include_directories(GrowlRender PRIVATE src)
+target_link_libraries(GrowlRender PRIVATE GWAssets juce::juce_audio_utils juce::juce_recommended_config_flags)
+target_compile_definitions(GrowlRender PUBLIC JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_MODAL_LOOPS_PERMITTED=1
+    JUCE_STANDALONE_APPLICATION=0 GW_VERSION_STRING="${PROJECT_VERSION}")
+set_target_properties(GrowlRender PROPERTIES EXCLUDE_FROM_ALL TRUE)
