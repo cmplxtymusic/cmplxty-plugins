@@ -66,7 +66,7 @@ inline const TpTables &tpTables()
     return t;
 }
 
-// Side-only 240 Hz LR4 bass-mono filter (attenuates Side < 120 Hz by >= 24 dB).
+// Side-only 120 Hz LR4 bass-mono filter (keeps < 120 Hz mono while preserving 120-250 Hz low-mid width).
 // Mid is untouched so mono signals and 50% dry/wet blends stay phase-aligned.
 struct SideBassMono
 {
@@ -76,7 +76,7 @@ struct SideBassMono
 
     void prepare(double fs) noexcept
     {
-        const double w0 = 2.0 * 3.14159265358979323846 * 240.0 / std::max(fs, 8000.0);
+        const double w0 = 2.0 * 3.14159265358979323846 * 120.0 / std::max(fs, 8000.0);
         const double cw = std::cos(w0), sw = std::sin(w0);
         const double alpha = sw / std::sqrt(2.0);
         const double a0 = 1.0 + alpha;
@@ -232,7 +232,7 @@ class TruePeakStage
             a = std::max(a, limA[(size_t)k]);
 
         constexpr float thrOn = 0.800f;  // -1.94 dB internal ceiling -> guarantees <= -1.00 dBTP
-        constexpr float thrOff = 1.94f;  // +5.76 dBFS lookahead ceiling for TP-off processed stress (zero 1x aliasing)
+        constexpr float thrOff = 0.995f; // 0 dBFS lookahead ceiling for TP-off processed path (zero 1x aliasing)
         const float effThr = isNeutral ? 1.0e9f : (thrOff + tg * (thrOn - thrOff));
         const float want = a > effThr ? effThr / a : 1.0f;
         if (want < limiter)

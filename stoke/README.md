@@ -2,7 +2,7 @@
 
 A mid-focus effect. STOKE brings the midrange forward cleanly: a single FOCUS knob lifts a chosen band, GLOW adds warm mid harmonics, and SMOOTH tames harsh peaks and low-mid mud so the lift stays musical. At FOCUS zero the plugin is a true wire. Gain match is on by default, so a new instance sits at about the same loudness as the input.
 
-VST3, CLAP and standalone. Windows x64; Linux x86_64 built locally. Mac universal arm64/x86_64 packaging is prepared for CI. Mono or stereo main bus with matching output. Zero samples of reported latency. Tail declaration 0.2 seconds.
+VST3, CLAP and standalone. Windows x64; Linux x86_64 built locally. Mac universal arm64/x86_64 packaging is prepared for CI. Mono or stereo main bus with matching output. Constant 48-sample (1 ms at 48 kHz) reported latency across all modes, TP on/off, and bypass. Tail declaration 0.2 seconds.
 
 ## Knobs
 
@@ -14,7 +14,11 @@ VST3, CLAP and standalone. Windows x64; Linux x86_64 built locally. Mac universa
 - **MID ONLY** — lift only the centre of a stereo image; the sides stay as they were.
 - **MIX**, **OUTPUT** — wet/dry and output gain.
 - **MATCH** — automatic gain match, on by default.
-- **LIMIT** — safety limiter at −1 dBFS, on by default.
+- **TP LIMIT -1 dBTP** — look-ahead true-peak limiter at −1.00 dBTP, on by default. With TP LIMIT off, the processed path still uses a smooth 0 dBFS look-ahead ceiling (neutral, mix 0, and bypass remain exact pass-through). Includes a 120 Hz side-only bass-mono stage to keep sub frequencies tight without collapsing low-mid stereo width.
+
+## Placement Note
+
+Place STOKE on a track, stem, or mix bus **before** the master limiter. Running **TP LIMIT -1 dBTP** on hot, already-mastered material will hold the limiter in continuous gain reduction and cost loudness (typically 2–5+ LU); disable TP LIMIT or move STOKE ahead of the master limiter when working on mastered audio.
 
 Twelve factory presets (Init, Subtle, Vocal Forward, Synth Lead, Bass Mids, Snare Crack, Master Glue, Guitar Bite, Podcast Voice, Drum Bus, Piano Body, Air Presence). User presets save as `.stoke` files.
 

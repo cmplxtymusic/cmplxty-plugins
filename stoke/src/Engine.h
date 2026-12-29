@@ -497,7 +497,7 @@ class Engine
             yL = inL + mix * (yL - inL);
             yR = inR + mix * (yR - inR);
 
-            // Side-only bass mono below 120 Hz (240 Hz LR4 HP on Side; Mid untouched).
+            // Side-only bass mono below 120 Hz (120 Hz LR4 HP on Side; Mid untouched).
             // Smoothly engaged when active; bit-exact zero when FOCUS=0 or MIX=0.
             if (stereo)
             {
@@ -528,7 +528,7 @@ class Engine
                 yL += dcAmt * (dcL - yL);
                 yR += dcAmt * (dcR - yR);
             }
-            // Constant 48-sample look-ahead true-peak limiter (-1.00 dBTP) + TP-off +5.76 dBFS lookahead ceiling + matched dry-delay bypass.
+            // Constant 48-sample look-ahead true-peak limiter (-1.00 dBTP) + TP-off 0 dBFS lookahead ceiling + matched dry-delay bypass.
             const bool tpEnable = raw[LimiterOn] >= 0.5f && !isNeutral;
             const bool bypassed = raw[Bypass] >= 0.5f;
             float outL = 0.f, outR = 0.f;

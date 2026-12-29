@@ -17,7 +17,7 @@ inline constexpr float kCentreDefault = 1650.f;
 inline constexpr float kWidthMin = 0.5f;
 inline constexpr float kWidthMax = 3.0f;
 inline constexpr float kWidthDefault = 1.6f;
-inline constexpr float kMaxBoostDb = 9.0f;
+inline constexpr float kMaxBoostDb = 7.5f;
 inline constexpr int kHarshBands = 3;
 inline constexpr float kHarshHz[kHarshBands] = { 2200.f, 3400.f, 5100.f };
 inline constexpr float kMudHz = 330.f;
@@ -85,8 +85,9 @@ inline float onePole(double sec, double sr)
 // Map FOCUS (0..1) to a mid-band boost in dB. Nearly linear, 4.5 dB at the default 0.5, 9 dB at 1.
 inline float focusBoostDb(float focus)
 {
+    // Smooth concave curve: +4.13 dB at default 0.5, +7.5 dB at 1.0 (keeps pushed 2-6 kHz <= +5.0 dB).
     const float f = clampf(focus, 0.f, 1.f);
-    return kMaxBoostDb * f;
+    return f * (9.0f - 1.5f * f);
 }
 
 // Bandwidth in octaves -> peaking Q (RBJ / analog prototype).
