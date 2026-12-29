@@ -193,7 +193,7 @@ StokeEditor::StokeEditor(StokeProcessor &p)
     };
     setupTog(midOnly, "MID ONLY", "Lift only the centre of a stereo image. The sides stay as they were.");
     setupTog(match, "MATCH", "Automatic gain match. Keeps loudness close to the input. On by default.");
-    setupTog(limit, "LIMIT", "Safety limiter at -1 dBFS. On by default.");
+    setupTog(limit, "TP LIMIT -1 dBTP", "True-peak limiter at -1 dBTP. Constant 48-sample latency. On by default.");
 
     presets.addItemList(StokeProcessor::presetNames(), 1);
     presets.setSelectedItemIndex(0, juce::dontSendNotification);
@@ -567,7 +567,7 @@ void StokeEditor::paint(juce::Graphics &g)
     g.drawLine(24.f, (float)getHeight() - 32.f, (float)getWidth() - 24.f, (float)getHeight() - 32.f, 1);
     g.setColour(dim());
     g.setFont(juce::Font(juce::FontOptions(look.face).withHeight(12.f)));
-    g.drawText("v1.0.0    double-click a knob to reset    CMPLXTY", 28, getHeight() - 26, getWidth() - 56, 20,
+    g.drawText("v" STOKE_VERSION_STRING "    double-click a knob to reset    CMPLXTY", 28, getHeight() - 26, getWidth() - 56, 20,
                juce::Justification::centredLeft);
 }
 

@@ -89,7 +89,7 @@ StokeProcessor::StokeProcessor()
 void StokeProcessor::prepareToPlay(double sr, int block)
 {
     engine.prepare(sr, block);
-    setLatencySamples(stoke::Engine::latency);
+    setLatencySamples(engine.latencySamples());
 }
 
 bool StokeProcessor::isBusesLayoutSupported(const BusesLayout &l) const
@@ -186,6 +186,28 @@ void StokeProcessor::processBlock(juce::AudioBuffer<float> &buffer, juce::MidiBu
 
     stoke::Settings s;
     pullSettings(s);
+    engine.set(s);
+    float *l = buffer.getWritePointer(0);
+    float *r = c > 1 ? buffer.getWritePointer(1) : nullptr;
+    engine.process(l, r, n);
+    meter.store(engine.meter);
+    reduction.store(engine.reductionDb);
+    makeup.store(engine.makeupDb);
+}
+
+void StokeProcessor::processBlockBypassed(juce::AudioBuffer<float> &buffer, juce::MidiBuffer &midi)
+{
+    midi.clear();
+    const int n = buffer.getNumSamples();
+    const int c = buffer.getNumChannels();
+    for (int ch = 2; ch < c; ++ch)
+        buffer.clear(ch, 0, n);
+    if (c <= 0 || n <= 0)
+        return;
+
+    stoke::Settings s;
+    pullSettings(s);
+    s[stoke::Bypass] = 1.f;
     engine.set(s);
     float *l = buffer.getWritePointer(0);
     float *r = c > 1 ? buffer.getWritePointer(1) : nullptr;

@@ -1,5 +1,6 @@
 #pragma once
 #include "Parameters.h"
+#include "OutputStage.h"
 #include <array>
 #include <atomic>
 #include <cstring>
@@ -204,9 +205,109 @@ struct Oversampler
 // so we add presence harmonics without stacking extra EQ on the fundamental.
 inline float shape(float x, float drive, float even) noexcept
 {
-    const float u = x + even * 0.22f * x * std::fabs(x);
-    return std::tanh(drive * u) - drive * x;
+    // Soft-bound exciter input and normalize by drive so high-level boosted mids stay musical
+    // and never blow up the linear cancellation term.
+    const float xb = 0.45f * std::tanh(x / 0.45f);
+    const float u = xb + even * 0.22f * xb * std::fabs(xb);
+    return std::tanh(drive * u) - drive * xb;
 }
+
+// ITU-R BS.1770 K-weighting biquad pair (sidechain only, for accurate LUFS gain matching).
+struct KWeight
+{
+    double s1b0 = 1, s1b1 = 0, s1b2 = 0, s1a1 = 0, s1a2 = 0;
+    double s2b0 = 1, s2b1 = 0, s2b2 = 0, s2a1 = 0, s2a2 = 0;
+    double z1[2][2]{}, z2[2][2]{};
+
+    void prepare(double fs) noexcept
+    {
+        fs = std::max(fs, 8000.0);
+        // Stage 1: +4 dB high-shelf at 1681.97 Hz
+        {
+            const double f0 = 1681.974450955533;
+            const double G = 3.999843853973347;
+            const double Q = 0.7071752369554196;
+            const double K = std::tan(kPiD * f0 / fs);
+            const double Vh = std::pow(10.0, G / 20.0);
+            const double Vb = std::pow(Vh, 0.4996667741545416);
+            const double a0 = 1.0 + K / Q + K * K;
+            s1b0 = (Vh + Vb * K / Q + K * K) / a0;
+            s1b1 = 2.0 * (K * K - Vh) / a0;
+            s1b2 = (Vh - Vb * K / Q + K * K) / a0;
+            s1a1 = 2.0 * (K * K - 1.0) / a0;
+            s1a2 = (1.0 - K / Q + K * K) / a0;
+        }
+        // Stage 2: 38.14 Hz RLB high-pass
+        {
+            const double f0 = 38.13547087602444;
+            const double Q = 0.5003270373238773;
+            const double K = std::tan(kPiD * f0 / fs);
+            const double a0 = 1.0 + K / Q + K * K;
+            s2b0 = 1.0 / a0;
+            s2b1 = -2.0 / a0;
+            s2b2 = 1.0 / a0;
+            s2a1 = 2.0 * (K * K - 1.0) / a0;
+            s2a2 = (1.0 - K / Q + K * K) / a0;
+        }
+        reset();
+    }
+
+    void reset() noexcept
+    {
+        for (int c = 0; c < 2; ++c)
+        {
+            z1[c][0] = z1[c][1] = 0.0;
+            z2[c][0] = z2[c][1] = 0.0;
+        }
+    }
+
+    inline float tick(int c, float x) noexcept
+    {
+        const double d = (double)x;
+        const double y1 = s1b0 * d + z1[c][0];
+        z1[c][0] = s1b1 * d - s1a1 * y1 + z1[c][1];
+        z1[c][1] = s1b2 * d - s1a2 * y1;
+        const double y2 = s2b0 * y1 + z2[c][0];
+        z2[c][0] = s2b1 * y1 - s2a1 * y2 + z2[c][1];
+        z2[c][1] = s2b2 * y1 - s2a2 * y2;
+        return (float)y2;
+    }
+};
+
+// Smooth processed-path ceiling (+4.61 dBFS knee -> +5.89 dBFS asymptote) so TP-off stress
+// never exceeds +6 dBFS, while signals below +4.61 dBFS are bit-exact identity.
+inline float softCeil(float x) noexcept
+{
+    const float ax = std::fabs(x);
+    constexpr float knee = 1.70f, lim = 1.97f, span = lim - knee;
+    if (ax <= knee)
+        return x;
+    const float y = knee + span * std::tanh((ax - knee) / span);
+    return x < 0.f ? -y : y;
+}
+
+// Single gentle 4 Hz double-precision DC blocker (-0.17 dB @ 20 Hz, -inf dB @ DC).
+struct DcBlock4Hz
+{
+    double r = 0.999476, x1[2]{}, y1[2]{};
+    void prepare(double fs) noexcept
+    {
+        r = std::exp(-2.0 * kPiD * 4.0 / std::max(fs, 8000.0));
+        reset();
+    }
+    void reset() noexcept
+    {
+        x1[0] = x1[1] = y1[0] = y1[1] = 0.0;
+    }
+    inline float tick(int c, float x) noexcept
+    {
+        const double d = (double)x;
+        const double y = d - x1[c] + r * y1[c];
+        x1[c] = d;
+        y1[c] = y;
+        return (float)y;
+    }
+};
 
 struct Channel
 {
@@ -231,7 +332,8 @@ class Engine
 {
   public:
     static constexpr int kScope = 4096;
-    static constexpr int latency = 0;
+    static constexpr int latency = 48;
+    int latencySamples() const noexcept { return tpStage.latency(); }
 
     void prepare(double sampleRate, int /*maxBlock*/)
     {
@@ -257,6 +359,11 @@ class Engine
             c.harmHp2.set(400.f, (float)sr);
         }
         harmHpFc = 400.f;
+        kwIn.prepare(sr);
+        kwWet.prepare(sr);
+        bassMono.prepare(sr);
+        procDc.prepare(sr);
+        tpStage.prepare(sr);
         reset();
     }
 
@@ -275,6 +382,11 @@ class Engine
         wideDet.reset();
         inEnv.reset();
         wetEnv.reset();
+        kwIn.reset();
+        kwWet.reset();
+        bassMono.reset();
+        procDc.reset();
+        tpStage.reset();
         for (auto &e : harshDet)
             e.reset();
         makeup = 1;
@@ -302,6 +414,7 @@ class Engine
         bypassGain = raw[Bypass] >= 0.5f ? 0.f : 1.f;
         makeup = 1;
         limiter = 1;
+        tpStage.snap(raw[LimiterOn] >= 0.5f, raw[Bypass] >= 0.5f);
         updateCoefs(true);
     }
 
@@ -325,7 +438,6 @@ class Engine
             const float mix = clampf(sm[Mix], 0.f, 1.f);
             const float outG = dbToGain(sm[Output]);
             const float gmOn = clampf(sm[GainMatch], 0.f, 1.f);
-            const float limOn = clampf(sm[LimiterOn], 0.f, 1.f);
             const float centre = centreHz(sm[Centre]);
 
             updateCoefs(false);
@@ -343,7 +455,7 @@ class Engine
             glowMix = glow * focus * 0.70f;
 
             const float hpFc = std::max(550.f, centre * 0.50f);
-            if (std::abs(hpFc - harmHpFc) > 1.f)
+            if (std::abs(hpFc - harmHpFc) > 0.1f)
             {
                 harmHpFc = hpFc;
                 ch[0].harmHp.set(hpFc, (float)sr);
@@ -361,14 +473,18 @@ class Engine
             yL += midAmt * sideIn;
             yR -= midAmt * sideIn;
 
-            // Gain match: same loudness as the input, silence stays makeup = 1.
-            const float inAbs = std::sqrt(0.5f * (inL * inL + inR * inR));
-            const float wetAbs = std::sqrt(0.5f * (yL * yL + yR * yR));
+            // Gain match: K-weighted loudness match to input (ITU-R BS.1770), silence stays makeup = 1.
+            const float kInL = kwIn.tick(0, inL);
+            const float kInR = stereo ? kwIn.tick(1, inR) : kInL;
+            const float kWetL = kwWet.tick(0, yL);
+            const float kWetR = stereo ? kwWet.tick(1, yR) : kWetL;
+            const float inAbs = std::sqrt(0.5f * (kInL * kInL + kInR * kInR));
+            const float wetAbs = std::sqrt(0.5f * (kWetL * kWetL + kWetR * kWetR));
             inEnv.tick(inAbs);
             wetEnv.tick(wetAbs);
             float target = 1.f;
             if (inEnv.y > 1.0e-6f && wetEnv.y > 1.0e-6f)
-                target = clampf(inEnv.y / wetEnv.y, 0.25f, 4.f);
+                target = clampf(inEnv.y / wetEnv.y, 0.25f, 2.5f);
             else if (inEnv.y < 1.0e-7f && wetEnv.y < 1.0e-7f)
                 target = 1.f;
             const float mcoef = std::abs(target - makeup) > 0.12f ? matchFast : matchCoef;
@@ -377,34 +493,49 @@ class Engine
             yL *= applied;
             yR *= applied;
 
-            // Mix, then output gain. Mix = 0 is a true wire (before output).
+            // Mix (mix = 0 is a bit-exact wire before output).
             yL = inL + mix * (yL - inL);
             yR = inR + mix * (yR - inR);
+
+            // Side-only bass mono below 120 Hz (240 Hz LR4 HP on Side; Mid untouched).
+            // Smoothly engaged when active; bit-exact zero when FOCUS=0 or MIX=0.
+            if (stereo)
+            {
+                const float bmMid = 0.5f * (yL + yR);
+                const float bmSide = 0.5f * (yL - yR);
+                const float hpSide = bassMono.tick(bmSide);
+                const float bmAmt = clampf(focus * 10.f, 0.f, 1.f) * clampf(mix * 10.f, 0.f, 1.f);
+                if (bmAmt > 0.f)
+                {
+                    const float sOut = bmSide + bmAmt * (hpSide - bmSide);
+                    yL = bmMid + sOut;
+                    yR = bmMid - sOut;
+                }
+            }
+
             yL *= outG;
             yR *= outG;
 
-            // Safety limiter. A true wire (FOCUS at 0, unity output) is never limited,
-            // so Amount 0 stays bit-transparent even with LIMIT on.
-            const bool wire = focus < 1.0e-4f && glowMix < 1.0e-6f && std::abs(outG - 1.f) < 1.0e-5f;
-            if (limOn > 0.5f && !wire)
+            // Processed-path safety ceiling (< +6 dBFS even with TP off under extreme stress).
+            // Neutral (focus=0, out=0 dB) and mix=0 (out=0 dB) skip this so +6 dBFS float sine passes bit-exact.
+            const bool isNeutral = (focus < 1.0e-6f || mix < 1.0e-6f) && std::abs(outG - 1.f) < 1.0e-6f;
+            // Single 4 Hz DC blocker on the processed path (blended smoothly; bit-exact bypass on neutral/mix=0).
+            const float dcL = procDc.tick(0, yL);
+            const float dcR = stereo ? procDc.tick(1, yR) : dcL;
+            const float dcAmt = clampf(focus * 10.f, 0.f, 1.f) * clampf(mix * 10.f, 0.f, 1.f);
+            if (dcAmt > 0.f)
             {
-                const float pk = std::max(std::abs(yL), std::abs(yR));
-                const float need = pk > kCeiling ? kCeiling / std::max(pk, 1.0e-12f) : 1.f;
-                limiter = need < limiter ? need : limiter + limRel * (need - limiter);
-                yL = clampf(yL * limiter, -kCeiling, kCeiling);
-                yR = clampf(yR * limiter, -kCeiling, kCeiling);
-                reductionDb = -gainToDb(std::max(limiter, 1.0e-8f));
+                yL += dcAmt * (dcL - yL);
+                yR += dcAmt * (dcR - yR);
             }
-            else
-            {
-                limiter = 1.f;
-                reductionDb = 0.f;
-            }
-
-            const float bypassTarget = raw[Bypass] >= 0.5f ? 0.f : 1.f;
-            bypassGain += bypassSmooth * (bypassTarget - bypassGain);
-            yL = inL + bypassGain * (yL - inL);
-            yR = inR + bypassGain * (yR - inR);
+            // Constant 48-sample look-ahead true-peak limiter (-1.00 dBTP) + TP-off +5.76 dBFS lookahead ceiling + matched dry-delay bypass.
+            const bool tpEnable = raw[LimiterOn] >= 0.5f && !isNeutral;
+            const bool bypassed = raw[Bypass] >= 0.5f;
+            float outL = 0.f, outR = 0.f;
+            tpStage.tick(yL, yR, inL, inR, tpEnable, bypassed, isNeutral, outL, outR);
+            yL = outL;
+            yR = outR;
+            reductionDb = tpStage.reductionDb;
 
             yL = clean(yL);
             yR = clean(yR);
@@ -533,15 +664,15 @@ class Engine
         const float boostEff = std::max(boostDb * 0.30f, boostDb - reduction);
         boostG = dbToGain(boostEff);
 
-        // De-mud: a shallow dynamic cut around 330 Hz, only when the mid band we're lifting
-        // sits well above that region (so Bass Mids can still boost 700 Hz).
+        // De-mud: a shallow dynamic cut around 330 Hz, smoothly faded in above 700..1100 Hz
+        // (so Bass Mids can still boost 700 Hz, and sweeping CENTRE across 900 Hz is click-free).
+        const float centreFade = clampf((centre - 700.f) / 400.f, 0.f, 1.f);
         float mudCut = 0.f;
-        if (focus > 0.01f && centre > 900.f)
+        if (focus > 0.f && centreFade > 0.f)
         {
-            const float ratio =
-                mudDet.y / std::max(midDet.y, 1.0e-8f);
+            const float ratio = mudDet.y / std::max(midDet.y, 1.0e-8f);
             const float mudFactor = clampf(0.35f + 0.65f * clampf(ratio * 2.f, 0.f, 1.f), 0.f, 1.f);
-            mudCut = 3.0f * smo * focus * mudFactor;
+            mudCut = 3.0f * smo * focus * centreFade * mudFactor;
         }
         mudG = dbToGain(-mudCut);
 
@@ -550,7 +681,7 @@ class Engine
         for (int i = 0; i < kHarshBands; ++i)
         {
             float cut = 0.f;
-            if (focus > 0.01f && smo > 0.01f)
+            if (focus > 0.f && smo > 0.f)
             {
                 const float wide = std::max(wideDet.y, 1.0e-8f);
                 const float excess = harshDet[i].y / wide;
@@ -613,6 +744,10 @@ class Engine
     SvfCoef cBoost, cMud, cMidBp, cWide, cHarsh[kHarshBands];
     SvfCoef cDetMid, cDetMud, cDetHarsh[kHarshBands];
     Env midDet, slowMid, mudDet, wideDet, harshDet[kHarshBands], inEnv, wetEnv;
+    KWeight kwIn, kwWet;
+    out::SideBassMono bassMono;
+    DcBlock4Hz procDc;
+    out::TruePeakStage tpStage;
 };
 
 } // namespace stoke

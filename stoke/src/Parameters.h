@@ -65,7 +65,7 @@ inline constexpr std::array<Definition, Count> definitions{{
     { "mix", "MIX", 0, 1, 1, "", Kind::Float, 0, nullptr },
     { "output", "OUTPUT", -24, 12, 0, "dB", Kind::Float, 0, nullptr },
     { "gainmatch", "MATCH", 0, 1, 1, "", Kind::Bool, 2, nullptr },
-    { "limiter", "LIMIT", 0, 1, 1, "", Kind::Bool, 2, nullptr },
+    { "limiter", "TP LIMIT -1 dBTP", 0, 1, 1, "", Kind::Bool, 2, nullptr },
     { "bypass", "BYPASS", 0, 1, 0, "", Kind::Bool, 2, nullptr },
 }};
 

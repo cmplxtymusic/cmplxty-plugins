@@ -9,7 +9,7 @@
 ; - Uses no comctl32/TaskDialog APIs.
 Unicode true
 !ifndef VERSION
-  !define VERSION "1.0.0"
+  !define VERSION "1.1.0"
 !endif
 !ifndef STAGE
   !define STAGE "..\dist\stage-windows-x64"
