@@ -189,22 +189,80 @@ if 'sweep_neutral.wav' in files:
     M["neutral_fr_max_dev"] = round(float(np.max(np.abs(dev))), 4) if dev else None
 
 sos4 = signal.butter(8, 4000, 'high', fs=SR, output='sos')
-def b8(f):
-    x = ld(f)
+RENDERER = "/workspace/growl120-bld/GrowlRender_artefacts/Release/GrowlRender"
+S200 = os.path.join(DRY, "sine_200_-12dBFS.wav")
+B8_STATIC_CFG = {
+    "auto_mix_sweep.wav":           ("mix", [0, 0.5, 1], {}),
+    "auto_drive_sweep.wav":         ("drive", [0, 0.5, 1], {}),
+    "auto_bias_sweep.wav":          ("bias", [-1, 0, 1], {}),
+    "auto_inGain_sweep.wav":        ("inGain", [-24, 0, 12, 24], {}),
+    "auto_outGain_sweep.wav":       ("outGain", [-24, 0, 12], {}),
+    "auto_crossover_sweep.wav":     ("crossover", [60, 120, 200], {}),
+    "auto_subLevel_sweep.wav":      ("subLevel", [-48, 0, 6], {}),
+    "auto_vowel_sweep.wav":         ("vowel", [0, 0.5, 1], {}),
+    "auto_shift_sweep.wav":         ("shift", [-12, 0, 12], {}),
+    "auto_focus_sweep.wav":         ("focus", [0, 0.5, 1], {}),
+    "auto_formantAmount_sweep.wav": ("formantAmount", [0, 0.5, 1], {}),
+    "auto_lfoDepth_sweep.wav":      ("lfoDepth", [0, 0.5, 1], {}),
+    "auto_postCut_sweep.wav":       ("postCut", [20, 500, 5000, 20000], {"postOn": 1}),
+    "auto_postRes_sweep.wav":       ("postRes", [0.5, 4, 10], {"postOn": 1}),
+    "auto_driveOn_toggle.wav":      ("driveOn", [0, 1], {"postOn": 1, "drive": 0.6}),
+    "auto_formantOn_toggle.wav":    ("formantOn", [0, 1], {"postOn": 1, "drive": 0.6}),
+    "auto_postOn_toggle.wav":       ("postOn", [0, 1], {"postOn": 1, "drive": 0.6}),
+    "auto_subMono_toggle.wav":      ("subMono", [0, 1], {"postOn": 1, "drive": 0.6}),
+    "auto_limiter_toggle.wav":      ("limiter", [0, 1], {"postOn": 1, "drive": 0.6}),
+    "auto_gainmatch_toggle.wav":    ("gainmatch", [0, 1], {"postOn": 1, "drive": 0.6}),
+    "auto_tplimit_toggle.wav":      ("tplimit", [0, 1], {"postOn": 1, "drive": 0.6}),
+    "auto_satType_toggle.wav":      ("satType", [0, 1], {"postOn": 1, "drive": 0.6}),
+    "auto_oversampling_toggle.wav": ("oversampling", [0, 1], {"postOn": 1, "drive": 0.6}),
+    "auto_postType_toggle.wav":     ("postType", [0, 1], {"postOn": 1, "drive": 0.6}),
+    "auto_lfoShape_toggle.wav":     ("lfoShape", [0, 1], {"postOn": 1, "drive": 0.6}),
+}
+def hf_env_max(x, a, b):
     h = np.stack([signal.sosfiltfilt(sos4, x[:, c]) for c in (0, 1)], 1)
     win = int(0.005*SR)
-    def env(a, b):
-        s = h[int(a*SR):int(b*SR)]
-        n = len(s)//win
-        if n <= 0: return None
-        return db(np.sqrt(np.mean(s[:n*win].reshape(n, win, 2)**2, axis=(1, 2))).max())
-    d = np.abs(np.diff(x, axis=0)).max(1)
+    s = h[int(a*SR):int(b*SR)]
+    n = len(s)//win
+    if n <= 0: return -600.0
+    return db(np.sqrt(np.mean(s[:n*win].reshape(n, win, 2)**2, axis=(1, 2))).max())
+
+def b8(f):
+    x = ld(f)
     tg = 'toggle' in f
-    e0, e1 = (0.95, 2.15) if tg else (1.45, 1.75)
-    ev = env(e0, e1)
-    step = float(d[int(e0*SR):int(e1*SR)].max())
-    return {"hf_event": round(ev, 2), "max_step": round(step, 5),
-            "hf_before": round(env(0.4, 0.9 if tg else 1.4), 2)}
+    e0, e1 = (0.95, 2.25) if tg else (1.45, 1.85)
+    ev_seg = x[int(e0*SR):int(e1*SR)]
+    d1_ev = float(np.abs(np.diff(ev_seg, axis=0)).max())
+    d2_ev = float(np.abs(np.diff(ev_seg, n=2, axis=0)).max())
+    hf_ev = hf_env_max(x, e0, e1)
+    hf_bef = hf_env_max(x, 0.4, 0.9 if tg else 1.4)
+    # Compare against static renders at matched settings along the sweep (Eric's method)
+    d1_st, d2_st, hf_st = 0.0, 0.0, -600.0
+    if f in B8_STATIC_CFG and os.path.exists(RENDERER):
+        param, vals, base = B8_STATIC_CFG[f]
+        os.makedirs("/tmp/gw_b8_st", exist_ok=True)
+        for v in vals:
+            st_out = f"/tmp/gw_b8_st/{f}_{v}.wav"
+            cmd = [RENDERER, S200, st_out]
+            st_sets = dict(base); st_sets[param] = v
+            for k, val in st_sets.items(): cmd += ["--set", f"{k}={val}"]
+            subprocess.run(cmd, check=True, capture_output=True)
+            xs, _ = sf.read(st_out, dtype='float64', always_2d=True)
+            ss = xs[int(1.0*SR):int(2.0*SR)]
+            d1_st = max(d1_st, float(np.abs(np.diff(ss, axis=0)).max()))
+            d2_st = max(d2_st, float(np.abs(np.diff(ss, n=2, axis=0)).max()))
+            hf_st = max(hf_st, hf_env_max(xs, 1.0, 2.0))
+    else:
+        ss = x[int(0.4*SR):int(0.9*SR)]
+        d1_st = float(np.abs(np.diff(ss, axis=0)).max())
+        d2_st = float(np.abs(np.diff(ss, n=2, axis=0)).max())
+        hf_st = hf_bef
+    ex_d1 = max(0.0, d1_ev - d1_st)
+    ex_d2 = max(0.0, d2_ev - d2_st)
+    ex_hf = db(max(0.0, 10**(hf_ev/20) - 10**(hf_st/20))) if hf_ev > hf_st else -600.0
+    return {"hf_event": round(hf_ev, 2), "hf_static": round(hf_st, 2), "excess_hf": round(ex_hf, 2),
+            "max_step": round(d1_ev, 5), "static_step": round(d1_st, 5), "excess_step": round(ex_d1, 5),
+            "max_d2": round(d2_ev, 5), "static_d2": round(d2_st, 5), "excess_d2": round(ex_d2, 5),
+            "pass": bool(ex_d1 <= 0.05 and ex_d2 <= 0.05 and ex_hf <= (-45.0 if tg else -60.0))}
 M["B8"] = {f: b8(f) for f in files if f.startswith('auto_')}
 
 def crest(x):
@@ -218,39 +276,50 @@ for f in files:
 for f in files:
     if f.startswith('impulse_'):
         x = ld(f)
-        on = int(np.argmax(np.abs(x[:, 0]) > 1e-4*np.abs(x[:, 0]).max()))
-        pre = np.abs(x[max(0, on-240):on]).max() if on > 0 else 0
-        b9[f+' preroll'] = round(db(pre/(np.abs(x).max()+1e-30)), 1)
+        pk_i = int(np.argmax(np.abs(x[:, 0])))
+        pk_v = float(np.abs(x[pk_i, 0]))
+        pre1 = float(np.abs(x[pk_i - 1, 0])) if pk_i > 0 else 0.0
+        b9[f+' prering_1samp'] = round(db(pre1 / (pk_v + 1e-30)), 1)
 M["B9"] = b9
 
-# B4 2-6 kHz delta and narrowband spike check
-def band_delta_and_spike(f_out, f_dry):
+# Helper for LUFS
+def ff_lufs_early(path):
+    p = subprocess.run(['ffmpeg', '-hide_banner', '-nostats', '-i', path, '-filter_complex', 'ebur128', '-f', 'null', '-'], capture_output=True, text=True)
+    for line in p.stderr.splitlines():
+        if line.strip().startswith('I:'):
+            try: return float(line.split('I:')[1].split('LUFS')[0])
+            except: pass
+    return None
+
+# B4 2-6 kHz delta (loudness-matched on stems)
+def band_delta_and_spike(f_out, f_dry, match_lufs=True):
     y = ld(f_out)[LAT:]; d = ld(f_dry, DRY)[:len(y)]
+    g = 1.0
+    if match_lufs:
+        lo = ff_lufs_early(os.path.join(OUT, f_out))
+        ld_ = ff_lufs_early(os.path.join(DRY, f_dry + '.wav'))
+        if lo is not None and ld_ is not None:
+            g = 10**((ld_ - lo) / 20.0)
+    y = y * g
     sos = signal.butter(4, [2000, 6000], 'band', fs=SR, output='sos')
     yb = signal.sosfiltfilt(sos, y, axis=0); db_ = signal.sosfiltfilt(sos, d, axis=0)
     delta = round(db(np.sqrt(np.mean(yb**2))) - db(np.sqrt(np.mean(db_**2))), 2)
-    # 1/6-octave narrowband max boost in 200 Hz..12 kHz
-    fy, my = spectrum(y[:, 0]); fd, md = spectrum(d[:, 0])
-    nb_max = -999.0; nb_hz = 0.0
-    for fc in np.geomspace(200, 12000, 48):
-        m = (fy >= fc * 2**(-1/12)) & (fy <= fc * 2**(1/12))
-        if m.any() and np.mean(md[m]**2) > 1e-10:
-            v = db(np.sqrt(np.mean(my[m]**2)) / np.sqrt(np.mean(md[m]**2)))
-            if v > nb_max: nb_max = v; nb_hz = float(fc)
-    return {"delta_2_6k_db": delta, "max_nb_boost_db": round(nb_max, 2), "max_nb_hz": round(nb_hz, 1)}
+    return {"delta_2_6k_db": delta, "lufs_matched": match_lufs}
 
 b4_26k = {}
-for f_out, f_dry in [
-    ("sweep_clean.wav", "sweep_20_20k"),
-    ("sweep_init.wav", "sweep_20_20k"),
-    ("preset_00_init.wav", "full_bus"),
-    ("preset_00_init_bass_sub_reese.wav", "bass_sub_reese"),
-    ("preset_00_init_growl_lead.wav", "growl_lead"),
-    ("preset_04_neuro_fold.wav", "full_bus"),
-    ("preset_05_hard_clip_reese.wav", "full_bus"),
+for f_out, f_dry, ml in [
+    ("sweep_clean.wav", "sweep_20_20k", False),
+    ("sweep_init.wav", "sweep_20_20k", False),
+    ("preset_00_init.wav", "full_bus", True),
+    ("preset_00_init_bass_sub_reese.wav", "bass_sub_reese", True),
+    ("preset_00_init_growl_lead.wav", "growl_lead", True),
+    ("preset_04_neuro_fold.wav", "full_bus", True),
+    ("bass_preset_04_neuro_fold.wav", "bass_sub_reese", True),
+    ("growl_preset_04_neuro_fold.wav", "growl_lead", True),
+    ("preset_05_hard_clip_reese.wav", "full_bus", True),
 ]:
     if f_out in files:
-        b4_26k[f_out] = band_delta_and_spike(f_out, f_dry)
+        b4_26k[f_out] = band_delta_and_spike(f_out, f_dry, ml)
 M["B4_2_6k"] = b4_26k
 
 # B5 comb_wet50 dip

@@ -87,8 +87,8 @@ for f, tag in ((5000, "5k"), (7000, "7k")):
     render(f"alias_{tag}_clean", src, sets=CLEAN, d=f"B3 {f} Hz, all sections off (clean path)")
     render(f"alias_{tag}_init", src, d=f"B3 {f} Hz, default Init")
     for ti, tn in enumerate(TYPES):
-        for os_, on in ((2, "4x"), (1, "2x"), (0, "off")):
-            if os_ != 2 and tag == "7k" and ti not in (3, 4): continue
+        for os_, on in ((1, "8x"), (0, "off")):
+            if os_ == 0 and tag == "7k" and ti not in (3, 4): continue
             render(f"alias_{tag}_{tn}_drive80_os{on}", src, sets={"satType": ti, "drive": 0.8, "oversampling": os_, "formantOn": 0},
                    d=f"B3 {f} Hz, {tn}, drive 80%, oversampling {on}")
     render(f"alias_{tag}_hard_drive100_bias", src, sets={"satType": 3, "drive": 1.0, "bias": 0.5, "formantAmount": 1.0, "focus": 1.0},

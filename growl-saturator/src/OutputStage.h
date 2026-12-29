@@ -61,8 +61,8 @@ public:
     void prepare (double sampleRate)
     {
         fs = sampleRate > 1000.0 ? sampleRate : 48000.0;
-        dcR = std::exp (-2.0 * (double) 3.14159265358979323846 * 15.0 / fs);
-        pdcR = std::exp (-2.0 * (double) 3.14159265358979323846 * 5.0 / fs);
+        dcR = std::exp (-2.0 * (double) 3.14159265358979323846 * 4.0 / fs);   // single gentle 4 Hz DC block (-0.17 dB @ 20 Hz)
+        pdcR = std::exp (-2.0 * (double) 3.14159265358979323846 * 3.0 / fs);
         {
             const double w0 = 2.0 * 3.14159265358979323846 * 240.0 / fs;   // 1.2.0: 240 Hz LR4 side cut: side below 120 Hz is down >= 24 dB
             const double cw = std::cos (w0), sw = std::sin (w0), alpha = sw / std::sqrt (2.0);
@@ -121,13 +121,10 @@ public:
                 cl = (float) (mOut + s2); cr = (float) (mOut - s2);
             }
             {
+                // Single 4 Hz DC blocker keeps sub flat to 20 Hz (-0.17 dB) while blocking DC below -85 dBFS.
                 const double y1l = (double) cl - dcX1[0] + dcR * dcY1[0]; dcX1[0] = cl; dcY1[0] = y1l;
-                const double y2l = y1l - dcX2[0] + dcR * dcY2[0];        dcX2[0] = y1l; dcY2[0] = y2l;
                 const double y1r = (double) cr - dcX1[1] + dcR * dcY1[1]; dcX1[1] = cr; dcY1[1] = y1r;
-                const double y2r = y1r - dcX2[1] + dcR * dcY2[1];        dcX2[1] = y1r; dcY2[1] = y2r;
-                const double y3l = y2l - dcX3[0] + dcR * dcY3[0];        dcX3[0] = y2l; dcY3[0] = y3l;   // 1.4.0: third 15 Hz stage
-                const double y3r = y2r - dcX3[1] + dcR * dcY3[1];        dcX3[1] = y2r; dcY3[1] = y3r;
-                cl = (float) y3l; cr = (float) y3r;
+                cl = (float) y1l; cr = (float) y1r;
             }
             for (int c = 0; c < 2; ++c)
             {

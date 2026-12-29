@@ -574,13 +574,15 @@ public:
         const float swCoef = 1.0f - std::exp (-1.0f / (0.005f * (float) sr)); // 5 ms: section switches and type cross-fades
         for (auto* s : { &sMono, &sDriveOn, &sFormOn, &sPostOn, &sPostHp, &sLim, &sLfoOut })
             s->coef = swCoef;
-        sMatch.coef = 1.0f - std::exp (-1.0f / (0.012f * (float) sr));   // 1.2.0: ~12 ms gain-match toggle crossfade
+        sMatch.coef = 1.0f - std::exp (-1.0f / (0.025f * (float) sr));   // 25 ms smooth gain-match toggle crossfade
         sLfoOut.coef = 1.0f - std::exp (-1.0f / (0.0015f * (float) sr));      // 1.5 ms LFO de-zipper
         gateCoef = 1.0f - std::exp (-1.0f / (0.003f * (float) sr));
-        matchCoef = 1.0f - std::exp (-1.0f / (0.40f * (float) sr));           // ~400 ms K-style window
+        matchCoef = 1.0f - std::exp (-1.0f / (0.40f * (float) sr));           // ~400 ms K-weighted window release
+        matchEnvAtk = 1.0f - std::exp (-1.0f / (0.005f * (float) sr));        // 5 ms fast upward envelope attack (prevents sweep overshoot)
         matchFast = 1.0f - std::exp (-1.0f / (0.060f * (float) sr));
+        matchDuck = 1.0f - std::exp (-1.0f / (0.004f * (float) sr));          // 4 ms fast downward duck so sweeps never slam softLimit
         typeStep = 1.0f / std::fmax (1.0f, 0.012f * (float) sr);   // 1.2.0: 12 ms shaper crossfade
-        dcR = 1.0f - 2.0f * (float) kPi * 12.0f / (float) sr;
+        dcR = 1.0f - 2.0f * (float) kPi * 4.0f / (float) sr;
         holdLen = std::max (64, (int) (0.004 * sr));
         reset();
         snapSmoothers();
@@ -823,12 +825,12 @@ public:
                 {
                     // K-weighted loudness detection (+4 dB shelf @ 1.5 kHz, 60 Hz HP) so gain match tracks LUFS accurately.
                     C.kwDryLp += kwShelfA * (dryExact - C.kwDryLp);
-                    float kd = C.kwDryLp + 1.45f * (dryExact - C.kwDryLp);
+                    float kd = C.kwDryLp + 1.38f * (dryExact - C.kwDryLp);
                     C.kwDryHp += kwHpA * (kd - C.kwDryHp);
                     kd -= C.kwDryHp;
 
                     C.kwWetLp += kwShelfA * (wet - C.kwWetLp);
-                    float kw = C.kwWetLp + 1.45f * (wet - C.kwWetLp);
+                    float kw = C.kwWetLp + 1.38f * (wet - C.kwWetLp);
                     C.kwWetHp += kwHpA * (kw - C.kwWetHp);
                     kw -= C.kwWetHp;
 
@@ -838,16 +840,18 @@ public:
                 tmpDry[c] = dryD;
                 tmpWet[c] = wet;
             }
-            // Automatic gain match (K-weighted ~400 ms window) so wet sits at the same LUFS as input.
+            // Automatic gain match (K-weighted, fast upward attack / fast downward duck, bounded [-18, +12] dB)
+            // so wet tracks input LUFS without overshooting into softLimit during filter/inGain sweeps.
             const float nn = (float) std::max (1, n);
-            inEnv += matchCoef * (inSqAcc / nn - inEnv);
-            wetEnv += matchCoef * (wetSqAcc / nn - wetEnv);
+            const float inSq = inSqAcc / nn, wetSq = wetSqAcc / nn;
+            inEnv  += (inSq  > inEnv  ? matchEnvAtk : matchCoef) * (inSq  - inEnv);
+            wetEnv += (wetSq > wetEnv ? matchEnvAtk : matchCoef) * (wetSq - wetEnv);
             if (inEnv < 1.0e-16f) inEnv = 1.0e-16f;
             if (wetEnv < 1.0e-16f) wetEnv = 1.0e-16f;
-            const float matched = matchA > 1.0e-6f ? std::fmax (0.01f, std::fmin (100.0f, std::sqrt (inEnv / wetEnv))) : 1.0f;
+            const float matched = matchA > 1.0e-6f ? std::fmax (0.125f, std::fmin (2.5f, 1.072f * std::sqrt (inEnv / wetEnv))) : 1.0f;
             const float want = 1.0f + matchA * (matched - 1.0f);
-            const bool fastGap = (want > makeup * 1.0965f) || (makeup > want * 1.0965f);   // |20*log10(want/makeup)| > 0.8 dB
-            const float ms = fastGap ? matchFast : matchCoef;
+            const bool fastGap = (want > makeup * 1.0965f) || (makeup > want * 1.0965f);
+            const float ms = (want < makeup) ? matchDuck : (fastGap ? matchFast : matchCoef);
             makeup += ms * (want - makeup);
             makeup += (1.0f - matchA) * (1.0f - makeup) * matchFast;   // release to 1 when Match is off
             inSqAcc = wetSqAcc = 0;
@@ -883,7 +887,7 @@ private:
     int osCur = 0, osReq = 0, hold = 0, holdLen = 192; float gate = 1.0f, gateTarget = 1.0f, gateCoef = 0.01f;
     int typeFrom = 0, typeTo = 0; float xf = 1.0f, typeStep = 0.01f; bool xfading = false;
     float dcR = 0.999f;
-    float inEnv = 1.0e-16f, wetEnv = 1.0e-16f, makeup = 1.0f, matchCoef = 0.001f, matchFast = 0.01f;
+    float inEnv = 1.0e-16f, wetEnv = 1.0e-16f, makeup = 1.0f, matchCoef = 0.001f, matchEnvAtk = 0.01f, matchFast = 0.01f, matchDuck = 0.01f;
     float inSqAcc = 0, wetSqAcc = 0, tmpDry[kMaxChannels] {}, tmpWet[kMaxChannels] {};
 };
 } // namespace gw

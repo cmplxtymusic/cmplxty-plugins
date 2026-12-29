@@ -59,7 +59,7 @@ APVTS::ParameterLayout GrowlProcessor::createLayout()
     flt ("bias", "Bias", -1.0f, 1.0f, 0.001f, 1.0f, 0.0f, A().withLabel ("%")
         .withStringFromValueFunction ([] (float v, int) { return String (roundToInt (v * 100.0f)); })
         .withValueFromStringFunction (fromPct));
-    choice ("oversampling", "Oversampling", StringArray { "Off", "2x", "4x" }, 2);
+    choice ("oversampling", "Oversampling", StringArray { "Off", "On (8x)" }, 1);
     // formant
     toggle ("formantOn", "Formant On", true);
     flt ("vowel", "Vowel", 0.0f, 1.0f, 0.001f, 1.0f, 0.4f, A().withStringFromValueFunction (vowelText).withValueFromStringFunction (vowelFromText));

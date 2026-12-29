@@ -8,7 +8,7 @@ const std::vector<pk::FactoryPreset>& pk::factoryPresets()
         { "Warm Tube Bass", { { "drive", 0.35f }, { "satType", 1 }, { "formantOn", 0 }, { "crossover", 90.0f } } },
         { "Growl Wobble", { { "drive", 0.6f }, { "vowel", 0.2f }, { "lfoDepth", 0.7f }, { "lfoRate", 3 }, { "focus", 0.7f } } },
         { "Yoi Talk", { { "drive", 0.55f }, { "satType", 2 }, { "vowel", 0.75f }, { "lfoDepth", 0.5f }, { "lfoRate", 2 }, { "lfoShape", 1 }, { "shift", 2.0f } } },
-        { "Neuro Fold", { { "drive", 0.8f }, { "satType", 2 }, { "bias", 0.25f }, { "vowel", 0.5f }, { "focus", 0.8f }, { "postOn", 1 }, { "postCut", 7000.0f }, { "outGain", -4.0f } } },
+        { "Neuro Fold", { { "drive", 0.8f }, { "satType", 2 }, { "bias", 0.25f }, { "vowel", 0.5f }, { "focus", 0.8f }, { "postOn", 1 }, { "postCut", 3800.0f }, { "outGain", -4.0f } } },
         { "Hard Clip Reese", { { "drive", 0.7f }, { "satType", 3 }, { "formantAmount", 0.5f }, { "vowel", 0.35f }, { "lfoDepth", 0.25f }, { "lfoRate", 0 } } },
         { "Diode Grit", { { "drive", 0.65f }, { "satType", 4 }, { "bias", -0.2f }, { "formantOn", 0 }, { "postOn", 1 }, { "postCut", 5500.0f } } },
         { "Vowel Sweep 1/16", { { "drive", 0.5f }, { "lfoDepth", 1.0f }, { "lfoRate", 4 }, { "lfoShape", 2 }, { "focus", 0.65f } } },
