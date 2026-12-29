@@ -223,6 +223,64 @@ for f in files:
         b9[f+' preroll'] = round(db(pre/(np.abs(x).max()+1e-30)), 1)
 M["B9"] = b9
 
+# B4 2-6 kHz delta and narrowband spike check
+def band_delta_and_spike(f_out, f_dry):
+    y = ld(f_out)[LAT:]; d = ld(f_dry, DRY)[:len(y)]
+    sos = signal.butter(4, [2000, 6000], 'band', fs=SR, output='sos')
+    yb = signal.sosfiltfilt(sos, y, axis=0); db_ = signal.sosfiltfilt(sos, d, axis=0)
+    delta = round(db(np.sqrt(np.mean(yb**2))) - db(np.sqrt(np.mean(db_**2))), 2)
+    # 1/6-octave narrowband max boost in 200 Hz..12 kHz
+    fy, my = spectrum(y[:, 0]); fd, md = spectrum(d[:, 0])
+    nb_max = -999.0; nb_hz = 0.0
+    for fc in np.geomspace(200, 12000, 48):
+        m = (fy >= fc * 2**(-1/12)) & (fy <= fc * 2**(1/12))
+        if m.any() and np.mean(md[m]**2) > 1e-10:
+            v = db(np.sqrt(np.mean(my[m]**2)) / np.sqrt(np.mean(md[m]**2)))
+            if v > nb_max: nb_max = v; nb_hz = float(fc)
+    return {"delta_2_6k_db": delta, "max_nb_boost_db": round(nb_max, 2), "max_nb_hz": round(nb_hz, 1)}
+
+b4_26k = {}
+for f_out, f_dry in [
+    ("sweep_clean.wav", "sweep_20_20k"),
+    ("sweep_init.wav", "sweep_20_20k"),
+    ("preset_00_init.wav", "full_bus"),
+    ("preset_00_init_bass_sub_reese.wav", "bass_sub_reese"),
+    ("preset_00_init_growl_lead.wav", "growl_lead"),
+    ("preset_04_neuro_fold.wav", "full_bus"),
+    ("preset_05_hard_clip_reese.wav", "full_bus"),
+]:
+    if f_out in files:
+        b4_26k[f_out] = band_delta_and_spike(f_out, f_dry)
+M["B4_2_6k"] = b4_26k
+
+# B5 comb_wet50 dip
+if 'comb_wet50.wav' in files:
+    y = ld('comb_wet50.wav')[LAT:, 0]; d = ld('sweep_20_20k', DRY)[:len(y), 0]
+    fy, my = spectrum(y); fd, md = spectrum(d)
+    mask = (fy >= 30) & (fy <= 18000) & (md > 1e-4 * md.max())
+    rat = 20 * np.log10(np.maximum(my[mask], 1e-30) / md[mask])
+    M["B5_comb"] = {"min_db": round(float(rat.min()), 3), "min_hz": round(float(fy[mask][np.argmin(rat)]), 1),
+                    "max_db": round(float(rat.max()), 3)}
+
+# B7 gain match LUFS
+def ff_lufs(path):
+    p = subprocess.run(['ffmpeg', '-hide_banner', '-nostats', '-i', path, '-filter_complex', 'ebur128', '-f', 'null', '-'], capture_output=True, text=True)
+    for line in p.stderr.splitlines():
+        if line.strip().startswith('I:'):
+            try: return float(line.split('I:')[1].split('LUFS')[0])
+            except: pass
+    return None
+
+dry_lufs = {s: ff_lufs(os.path.join(DRY, s + '.wav')) for s in ("bass_sub_reese", "growl_lead")}
+b7_gm = {}
+for f in files:
+    if f.startswith('gainmatch_on_'):
+        stem = "bass_sub_reese" if "bass_sub_reese" in f else "growl_lead"
+        lv = ff_lufs(os.path.join(OUT, f))
+        if lv is not None and dry_lufs[stem] is not None:
+            b7_gm[f] = {"lufs": lv, "dry_lufs": dry_lufs[stem], "delta_lu": round(lv - dry_lufs[stem], 2)}
+M["B7_gainmatch"] = b7_gm
+
 json.dump(M, open(os.path.join(OUT, 'metrics.json'), 'w'), indent=1)
 print('files', len(files), 'nan', nan)
 print('B1 idle', idle, 'maxpeak', M['B1']['max_peak_dbfs'], M['B1']['max_peak_file'], 'over', M['B1']['over_plus6'])

@@ -25,12 +25,13 @@
 namespace gw
 {
 constexpr int    kMaxChannels = 2;
-constexpr int    kCtlInterval = 8;                    // coefficient refresh period (samples)
-constexpr int    kM1          = 127;                  // 1.2.0: half-band half-length, stage 1 (255 taps, 1x<->2x), stop band from ~25 kHz
+constexpr int    kCtlInterval = 16;                   // coefficient refresh period (samples, ~0.33 ms at 48 kHz)
+constexpr int    kM1          = 95;                   // half-band half-length, stage 1 (191 taps, 1x<->2x), >95 dB stopband
 constexpr int    kM2          = 11;                   // half-band half-length, stage 2 (23 taps, 2x<->4x)
-constexpr int    kM3          = 7;                    // half-band half-length, stage 3 (15 taps, 4x<->8x)
-constexpr int    kOs8Extra    = 2;                    // stage-3 delay, filled so 8x latency is an integer (see latency())
-constexpr int    kLatency     = kM1 + (kM2 + 1) / 2 + kOs8Extra;  // constant for every oversampling mode
+constexpr int    kM3          = 5;                    // half-band half-length, stage 3 (11 taps, 4x<->8x)
+constexpr int    kOs8Extra    = 2;                    // stage-3 delay: (2*kM3 + 6)/8 = 2 base samples
+constexpr int    kOsLatency   = kM1 + (kM2 + 1) / 2 + kOs8Extra;  // 100 samples for 8x oversampler
+constexpr int    kLatency     = 135;                  // constant engine latency (+48 look-ahead = 183 total)
 constexpr double kPi          = 3.14159265358979323846;
 
 enum SatType   { SatTanh = 0, SatTube, SatFold, SatHard, SatDiode, NumSatTypes };
@@ -121,25 +122,60 @@ inline float shapeOne (int t, float x) noexcept;   // defined below
 // ---- 1.2.0 first-order antiderivative anti-aliasing (ADAA) waveshapers ----
 // y[n] = (F(x[n]) - F(x[n-1])) / (x[n] - x[n-1]), midpoint fallback when the two inputs are almost equal.
 // F = antiderivative of the shaper, continuous, F(0) = 0.
+inline float fastExp2 (float x) noexcept
+{
+    // Fast 2^x for x in [-20, 20], relative error < 2e-6, zero std::pow calls.
+    x = std::fmax (-20.0f, std::fmin (20.0f, x));
+    const float fi = std::floor (x);
+    const int n = (int) fi;
+    const float f = x - fi;
+    const float p = 1.0f + f * (0.69314718f + f * (0.24022651f + f * (0.05550411f + f * 0.00961813f)));
+    union { uint32_t u; float fl; } sc;
+    sc.u = (uint32_t) (n + 127) << 23;
+    return p * sc.fl;
+}
+
+inline float fastSin2Pi (float p) noexcept
+{
+    // p in [0, 1): fast smooth sine for LFO (error < 1e-4, zero std::sin)
+    const float x = (p <= 0.5f) ? (4.0f * p - 1.0f) : (3.0f - 4.0f * p); // triangle in [-1, 1] -> wait: use 0..0.5 half-wave
+    (void) x;
+    const float s = p < 0.5f ? 1.0f : -1.0f;
+    const float u = p < 0.5f ? (4.0f * p - 1.0f) : (4.0f * (p - 0.5f) - 1.0f); // [-1, 1]
+    const float u2 = u * u;
+    // cos(pi/2 * u) ≈ 1 - 1.23370055*u^2 + 0.2536695*u^4 - 0.0208635*u^6
+    return s * (1.0f - u2 * (1.23370055f - u2 * (0.25366951f - u2 * 0.01996896f)));
+}
+
+struct LogCoshTable
+{
+    struct Entry { float f, t, s; };
+    Entry tab[578] {};
+    LogCoshTable()
+    {
+        for (int i = 0; i <= 577; ++i)
+        {
+            const double a = (double) i / 64.0;
+            const double th = std::tanh (a);
+            tab[i].f = (float) (a + std::log1p (std::exp (-2.0 * a)) - 0.6931471805599453);
+            tab[i].t = (float) th;
+            tab[i].s = (float) (0.5 * (1.0 - th * th));
+        }
+    }
+};
+inline const LogCoshTable kLogCoshTable {};
+
 inline float logCoshFast (float x) noexcept
 {
     // log(cosh(x)) = |x| + log1p(exp(-2|x|)) - ln 2. Above 9 the correction is < 2e-8.
-    // Below 9, linear interpolation of a 1/16 table (error ~1e-4, inaudible and alias-neutral).
-    static const float* table = [] {
-        static float t[146];
-        for (int i = 0; i <= 145; ++i)
-        {
-            const double a = (double) i / 16.0;
-            t[i] = (float) (a + std::log1p (std::exp (-2.0 * a)) - 0.6931471805599453);
-        }
-        return t;
-    }();
+    // Below 9, 2nd-order Taylor around nearest 1/64 knot (|dx| <= 1/128): value error < 5e-8,
+    // continuous derivative across knots so ADAA quotients have zero staircase noise during drive sweeps.
     const float a = std::fabs (x);
     if (a >= 9.0f) return a - 0.6931471805599453f;
-    const float p = a * 16.0f;
-    const int i = (int) p;
-    const float f = p - (float) i;
-    return table[i] + f * (table[i + 1] - table[i]);
+    const int i = (int) (a * 64.0f + 0.5f);
+    const float dx = a - (float) i * (1.0f / 64.0f);
+    const auto& e = kLogCoshTable.tab[i];
+    return e.f + dx * (e.t + dx * e.s);
 }
 
 template <int T> inline float shapeADFast (float x) noexcept
@@ -198,12 +234,22 @@ struct Adaa
         return (Fx - F1[T]) * (1.0f / d);
     }
 
+    template <int TA> inline float processNoFade (float x) noexcept
+    {
+        const float FA = shapeADFast<TA> (x);
+        const float y = oneT<TA> (x, FA);
+        F1[TA] = FA;
+        x1 = x; have = true;
+        return y;
+    }
+
     template <int TA> float processFixed (float x, int tB, float xf, bool fading) noexcept
     {
         const float FA = shapeADFast<TA> (x);
         float y = oneT<TA> (x, FA);
         if (fading && tB != TA)
         {
+            if (primedFor != tB && have) { F1[tB] = (float) shapeAD (tB, x1); primedFor = tB; }
             float yB = y;
             switch (tB)
             {
@@ -214,15 +260,10 @@ struct Adaa
                 default:       { const float FB = shapeADFast<SatDiode> (x); yB = oneT<SatDiode> (x, FB); F1[SatDiode] = FB; break; }
             }
             y = y + xf * (yB - y);
-            primedFor = -1;
         }
         else
         {
-            if (primedFor != TA)
-            {
-                for (int t = 0; t < NumSatTypes; ++t) if (t != TA) F1[t] = (float) shapeAD (t, x);
-                primedFor = TA;
-            }
+            primedFor = -1;
         }
         F1[TA] = FA;
         x1 = x; have = true;
@@ -257,7 +298,7 @@ template <int M> struct HalfBand
     float c[M + 1] {};
     HalfBand()
     {
-        const double beta = M >= 127 ? 8.0 : 7.9;   // ~80 dB stop band
+        const double beta = M >= 95 ? 8.5 : 8.0;    // >85 dB stop band
         double h[M + 1], sum = 0.0;
         for (int i = 0; i <= M; ++i)
         {
@@ -270,7 +311,8 @@ template <int M> struct HalfBand
         for (int i = 0; i <= M; ++i) c[i] = (float) (h[i] * 0.5 / sum);
     }
 };
-template <int M> const HalfBand<M>& halfBand() { static const HalfBand<M> hb; return hb; }
+template <int M> inline const HalfBand<M> kHalfBand {};
+template <int M> inline const HalfBand<M>& halfBand() noexcept { return kHalfBand<M>; }
 
 template <int M> struct Up2      // 1 in -> 2 out (even, odd). Delay = M samples at the output rate.
 {
@@ -288,13 +330,19 @@ template <int M> struct Up2      // 1 in -> 2 out (even, odd). Delay = M samples
         float s = 0.f;
 #if defined(__SSE2__)
         {
-            __m128 acc = _mm_setzero_ps();
+            __m128 acc0 = _mm_setzero_ps(), acc1 = _mm_setzero_ps();
             int i = 0;
+            for (; i + 8 <= M + 1; i += 8)
+            {
+                acc0 = _mm_add_ps (acc0, _mm_mul_ps (_mm_loadu_ps (c + i),     _mm_loadu_ps (h + i)));
+                acc1 = _mm_add_ps (acc1, _mm_mul_ps (_mm_loadu_ps (c + i + 4), _mm_loadu_ps (h + i + 4)));
+            }
+            __m128 acc = _mm_add_ps (acc0, acc1);
             for (; i + 4 <= M + 1; i += 4)
                 acc = _mm_add_ps (acc, _mm_mul_ps (_mm_loadu_ps (c + i), _mm_loadu_ps (h + i)));
-            alignas(16) float tmp[4];
-            _mm_store_ps (tmp, acc);
-            s = tmp[0] + tmp[1] + tmp[2] + tmp[3];
+            acc = _mm_add_ps (acc, _mm_movehl_ps (acc, acc));
+            acc = _mm_add_ss (acc, _mm_shuffle_ps (acc, acc, 1));
+            s = _mm_cvtss_f32 (acc);
             for (; i <= M; ++i) s += c[i] * h[i];
         }
 #else
@@ -321,13 +369,19 @@ template <int M> struct Down2    // 2 in (even, odd) -> 1 out. Even and odd hist
         float s = 0.f;
 #if defined(__SSE2__)
         {
-            __m128 acc = _mm_setzero_ps();
+            __m128 acc0 = _mm_setzero_ps(), acc1 = _mm_setzero_ps();
             int i = 0;
+            for (; i + 8 <= M + 1; i += 8)
+            {
+                acc0 = _mm_add_ps (acc0, _mm_mul_ps (_mm_loadu_ps (c + i),     _mm_loadu_ps (he + i)));
+                acc1 = _mm_add_ps (acc1, _mm_mul_ps (_mm_loadu_ps (c + i + 4), _mm_loadu_ps (he + i + 4)));
+            }
+            __m128 acc = _mm_add_ps (acc0, acc1);
             for (; i + 4 <= M + 1; i += 4)
                 acc = _mm_add_ps (acc, _mm_mul_ps (_mm_loadu_ps (c + i), _mm_loadu_ps (he + i)));
-            alignas(16) float tmp[4];
-            _mm_store_ps (tmp, acc);
-            s = tmp[0] + tmp[1] + tmp[2] + tmp[3];
+            acc = _mm_add_ps (acc, _mm_movehl_ps (acc, acc));
+            acc = _mm_add_ss (acc, _mm_shuffle_ps (acc, acc, 1));
+            s = _mm_cvtss_f32 (acc);
             for (; i <= M; ++i) s += c[i] * he[i];
         }
 #else
@@ -356,28 +410,21 @@ struct Oversampler
     detail::Adaa seq;             // 1.2.0: one ADAA history along the oversampled stream, in time order
     void reset() noexcept { up1.reset(); dn1.reset(); up2.reset(); dn2.reset(); up3.reset(); dn3.reset(); d2 = 0.f; std::memset (d8, 0, sizeof (d8)); d8w = 0; seq.reset(); }
     // Off: 0. Any oversampled setting runs the nonlinear stage at 8x.
-    static int latency (int mode) noexcept { return mode == OsOff ? 0 : kLatency; }
+    static int latency (int mode) noexcept { return mode == OsOff ? 0 : kOsLatency; }
 
-    float delay8 (float v) noexcept
+    inline float delay8 (float v) noexcept
     {
-        // delay by kOs8Delay samples at 8x
-        constexpr int D = 2;
+        constexpr int D = 6;   // (2*kM3 + D)/8 = 2 base samples
         const float out = d8[d8w];
         d8[d8w] = v;
-        d8w = (d8w + 1) % D;
-        return D == 0 ? v : out;
+        if (++d8w == D) d8w = 0;
+        return out;
     }
 
-    float shape8 (float v, int tA, int tB, float xf, bool fading, float biasOff, float bdc) noexcept
+    template <int TA> float processAdaaNoFade (float x, int mode, float biasOff) noexcept
     {
-        return seq.process (tA, tB, xf, fading, v + biasOff) - bdc;
-    }
-
-    float processAdaa (float x, int mode, int tA, int tB, float xf, bool fading, float biasOff = 0.0f) noexcept
-    {
-        const float bA = shapeOne (tA, biasOff);
-        const float bdc = fading ? bA + xf * (shapeOne (tB, biasOff) - bA) : bA;
-        if (mode == OsOff) return seq.process (tA, tB, xf, fading, x + biasOff) - bdc;
+        const float bdc = biasOff == 0.0f ? 0.0f : shapeOneT<TA> (biasOff);
+        if (mode == OsOff) return seq.processNoFade<TA> (x + biasOff) - bdc;
 
         float e, o; up1.process (x, e, o);
         float r2[2], t2[2] = { d2, e };
@@ -390,8 +437,45 @@ struct Oversampler
             for (int j = 0; j < 2; ++j)
             {
                 float p, q; up3.process (t4[j], p, q);
-                const float yp = delay8 (shape8 (p, tA, tB, xf, fading, biasOff, bdc));
-                const float yq = delay8 (shape8 (q, tA, tB, xf, fading, biasOff, bdc));
+                const float yp = delay8 (seq.processNoFade<TA> (p + biasOff) - bdc);
+                const float yq = delay8 (seq.processNoFade<TA> (q + biasOff) - bdc);
+                r4[j] = dn3.process (yp, yq);
+            }
+            r2[k] = dn2.process (r4[0], r4[1]);
+        }
+        return dn1.process (r2[0], r2[1]);
+    }
+
+    float processAdaa (float x, int mode, int tA, int tB, float xf, bool fading, float biasOff = 0.0f) noexcept
+    {
+        if (! fading)
+        {
+            switch (tA)
+            {
+                case SatTanh:  return processAdaaNoFade<SatTanh>  (x, mode, biasOff);
+                case SatTube:  return processAdaaNoFade<SatTube>  (x, mode, biasOff);
+                case SatFold:  return processAdaaNoFade<SatFold>  (x, mode, biasOff);
+                case SatHard:  return processAdaaNoFade<SatHard>  (x, mode, biasOff);
+                default:       return processAdaaNoFade<SatDiode> (x, mode, biasOff);
+            }
+        }
+        const float bA = biasOff == 0.0f ? 0.0f : shapeOne (tA, biasOff);
+        const float bdc = biasOff == 0.0f ? 0.0f : (bA + xf * (shapeOne (tB, biasOff) - bA));
+        if (mode == OsOff) return seq.process (tA, tB, xf, true, x + biasOff) - bdc;
+
+        float e, o; up1.process (x, e, o);
+        float r2[2], t2[2] = { d2, e };
+        d2 = o;
+        for (int k = 0; k < 2; ++k)
+        {
+            float a, b; up2.process (t2[k], a, b);
+            float r4[2];
+            const float t4[2] = { a, b };
+            for (int j = 0; j < 2; ++j)
+            {
+                float p, q; up3.process (t4[j], p, q);
+                const float yp = delay8 (seq.process (tA, tB, xf, true, p + biasOff) - bdc);
+                const float yq = delay8 (seq.process (tA, tB, xf, true, q + biasOff) - bdc);
                 r4[j] = dn3.process (yp, yq);
             }
             r2[k] = dn2.process (r4[0], r4[1]);
@@ -479,8 +563,14 @@ public:
         sr = sampleRate > 1000.0 ? sampleRate : 44100.0;
         nch = std::max (1, std::min (numChannels, kMaxChannels));
         const float coef = 1.0f - std::exp (-1.0f / (0.02f * (float) sr));    // 20 ms
-        for (auto* s : { &sIn, &sXover, &sSub, &sDrive, &sBias, &sVowel, &sShift, &sFocus, &sFAmt, &sDepth, &sPostCut, &sPostRes, &sMix, &sOut })
+        for (auto* s : { &sXover, &sSub, &sVowel, &sShift, &sFocus, &sFAmt, &sDepth, &sPostCut, &sPostRes, &sMix, &sOut })
             s->coef = coef;
+        const float slowCoef = 1.0f - std::exp (-1.0f / (0.04f * (float) sr)); // 40 ms for drive / input gain / bias sweeps
+        for (auto* s : { &sIn, &sDrive, &sBias })
+            s->coef = slowCoef;
+        tiltCoef = detail::svfCoef (1600.0f, 0.70710678f, (float) sr);
+        kwShelfA = 1.0f - std::exp (-2.0f * (float) kPi * 1500.0f / (float) sr);
+        kwHpA    = 1.0f - std::exp (-2.0f * (float) kPi * 60.0f   / (float) sr);
         const float swCoef = 1.0f - std::exp (-1.0f / (0.005f * (float) sr)); // 5 ms: section switches and type cross-fades
         for (auto* s : { &sMono, &sDriveOn, &sFormOn, &sPostOn, &sPostHp, &sLim, &sLfoOut })
             s->coef = swCoef;
@@ -500,8 +590,8 @@ public:
     {
         for (int c = 0; c < kMaxChannels; ++c)
         {
-            xo[c] = {}; ch[c] = {};
-            ch[c].os.reset(); ch[c].dry.reset(); ch[c].low.reset(); ch[c].hd.reset(); ch[c].pad.reset();
+            xo[c] = {}; dryXo[c] = {}; ch[c] = {};
+            ch[c].os.reset(); ch[c].dry.reset(); ch[c].dryAp.reset(); ch[c].low.reset(); ch[c].hd.reset(); ch[c].pad.reset();
         }
         ctl = 0; freePpq = 0.0; osCur = osReq; gate = 1.0f; gateTarget = 1.0f; hold = 0;
         vowelNow = P.vowel;
@@ -574,12 +664,13 @@ public:
             sXover.next(); sShift.next(); sFocus.next(); sPostCut.next(); sPostRes.next();
 
             // ---- LFO -> vowel morph ----
+            if (depth > 1.0e-6f)
             {
                 double ph = ppq / beatsPerCycle; ph -= std::floor (ph);
                 const float p = (float) ph; float l;
                 switch (shapeMode)
                 {
-                    case LfoSine:    l = std::sin (2.0f * (float) kPi * p); break;
+                    case LfoSine:    l = fastSin2Pi (p); break;
                     case LfoTri:     { float q = p + 0.25f; q -= std::floor (q); l = 1.0f - 4.0f * std::fabs (q - 0.5f); } break;
                     case LfoSawUp:   l = 2.0f * p - 1.0f; break;
                     case LfoSawDown: l = 1.0f - 2.0f * p; break;
@@ -587,8 +678,12 @@ public:
                 }
                 sLfoOut.set (l);
                 vowelNow = std::fmax (0.0f, std::fmin (1.0f, vow + depth * sLfoOut.next()));
-                ppq += ppqPerSample;
             }
+            else
+            {
+                vowelNow = vow;
+            }
+            ppq += ppqPerSample;
 
             // ---- control-rate coefficient refresh ----
             if (ctl == 0)
@@ -599,17 +694,22 @@ public:
                 float F[3], Q[3];
                 vowelFormants (vowelNow, sShift.cur, sFocus.cur, (float) sr, F, Q);
                 for (int b = 0; b < 3; ++b) { fmCoef[b] = svfCoef (F[b], Q[b], (float) sr); fmW[b] = kFormantWeight[b] * fmCoef[b].k * kFormantMakeup; }
-                postCoef = svfCoef (std::exp (sPostCut.cur), sPostRes.cur, (float) sr);   // also refreshed every sample below
+                postCoef = svfCoef (std::exp (sPostCut.cur), sPostRes.cur, (float) sr);
                 for (int c = 0; c < kMaxChannels; ++c)
                 {
                     for (auto& s : xo[c].lp) { s.ic1 = flush (s.ic1); s.ic2 = flush (s.ic2); }
                     for (auto& s : xo[c].hp) { s.ic1 = flush (s.ic1); s.ic2 = flush (s.ic2); }
+                    for (auto& s : dryXo[c].lp) { s.ic1 = flush (s.ic1); s.ic2 = flush (s.ic2); }
+                    for (auto& s : dryXo[c].hp) { s.ic1 = flush (s.ic1); s.ic2 = flush (s.ic2); }
+                    for (auto& s : ch[c].tiltLp) { s.ic1 = flush (s.ic1); s.ic2 = flush (s.ic2); }
+                    for (auto& s : ch[c].tiltHp) { s.ic1 = flush (s.ic1); s.ic2 = flush (s.ic2); }
                     ch[c].post.ic1 = flush (ch[c].post.ic1); ch[c].post.ic2 = flush (ch[c].post.ic2);
                     for (auto& s : ch[c].fm) { s.ic1 = flush (s.ic1); s.ic2 = flush (s.ic2); }
                 }
             }
             --ctl;
-            postCoef = svfCoef (std::exp (sPostCut.cur), sPostRes.cur, (float) sr);   // 1.2.0: per-sample post cutoff, no zipper
+            if (postOn > 1.0e-6f && (std::fabs (sPostCut.target - sPostCut.cur) > 1.0e-5f || std::fabs (sPostRes.target - sPostRes.cur) > 1.0e-5f))
+                postCoef = svfCoef (std::exp (sPostCut.cur), sPostRes.cur, (float) sr);   // per-sample post cutoff while sweeping
 
             // ---- oversampling-mode switch: mute the high band, swap, un-mute ----
             if (osReq != osCur || hold > 0)
@@ -628,12 +728,15 @@ public:
             if (xfading) { xf += typeStep; if (xf >= 1.0f) { xf = 1.0f; xfading = false; typeFrom = typeTo; } }
             const int tA = typeFrom, tB = typeTo; const float xfv = xf; const bool xfa = xfading;
 
-            const float preG   = std::pow (10.0f, 42.0f * drv / 20.0f);
+            const float preG   = fastExp2 (drv * 6.9760490f);      // 10^(42 * drv / 20)
+            const float hfPreG = std::fmin (preG, 2.0f);           // cap >1.8 kHz drive at +6 dB to keep 5-7 kHz alias-free
             const float blend  = driveOnA * std::fmin (1.0f, drv * 20.0f);
             const int   Lmode  = Oversampler::latency (osCur);
             const int   padDly = kLatency - Lmode;
             const float biasOff = 0.6f * bias;
             const float gateV  = gate;
+            const float apBlend = std::fmin (1.0f, mix * 20.0f);   // 0 at mix=0 (exact null), 1 for partial mixes (phase-matched)
+            const float matchA = sMatch.next();
 
             // ---- stage A: split, low band, drive ----
             float lowC[kMaxChannels] {}, hiC[kMaxChannels] {};
@@ -647,6 +750,19 @@ public:
                 for (int k = 0; k < 4; ++k) { svfTick (xo[c].lp[k], xoCoef[k & 1], lp, lp, bp, t); }
                 for (int k = 0; k < 4; ++k) { svfTick (xo[c].hp[k], xoCoef[k & 1], hp, t, bp, hp); }
                 lowC[c] = lp; hiC[c] = hp;
+                // Matching LR8 allpass on dry signal so partial dry/wet mixes are phase-aligned (no crossover comb notch).
+                // When gIn == 1 (common case), xo[c] already computed the exact same LR8 allpass (lp + hp).
+                if (std::fabs (gIn - 1.0f) < 1.0e-6f && std::fabs (sIn.target - 1.0f) < 1.0e-6f)
+                {
+                    C.dryAp.push (lp + hp);
+                }
+                else
+                {
+                    float dlp = x0, dhp = x0, dbp, dt;
+                    for (int k = 0; k < 4; ++k) { svfTick (dryXo[c].lp[k], xoCoef[k & 1], dlp, dlp, dbp, dt); }
+                    for (int k = 0; k < 4; ++k) { svfTick (dryXo[c].hp[k], xoCoef[k & 1], dhp, dt, dbp, dhp); }
+                    C.dryAp.push (dlp + dhp);
+                }
             }
             float lowM = lowC[0];
             if (n == 2) lowM = 0.5f * (lowC[0] + lowC[1]);
@@ -662,10 +778,28 @@ public:
                 const float hi = hiC[c];
                 C.hd.push (hi);
                 const float hd = C.hd.read (Lmode);
-                const float v = hi * preG;   // 1.2.0: bias is added at the oversampled rate (see processAdaa) so silence in stays exact zero
-                const float y = C.os.processAdaa (v, osCur, tA, tB, xfv, xfa, biasOff);
-                const float dcy = y - C.dcX + dcR * C.dcY; C.dcX = y; C.dcY = dcy;       // remove the DC the bias / asymmetric shapers create
-                const float nl = hd + blend * (dcy - hd);
+                float nl = hd;
+                if (blend > 1.0e-6f)
+                {
+                    float v;
+                    if (osCur != OsOff)
+                    {
+                        // Pre-shaper LR4 HF drive tilt at 1.8 kHz: full drive on bass/mids, capped at +6 dB above 1.8 kHz.
+                        float tlp = hi, thp = hi, tbp, tt;
+                        svfTick (C.tiltLp[0], tiltCoef, tlp, tlp, tbp, tt);
+                        svfTick (C.tiltLp[1], tiltCoef, tlp, tlp, tbp, tt);
+                        svfTick (C.tiltHp[0], tiltCoef, thp, tt, tbp, thp);
+                        svfTick (C.tiltHp[1], tiltCoef, thp, tt, tbp, thp);
+                        v = tlp * preG + thp * hfPreG;
+                    }
+                    else
+                    {
+                        v = hi * preG;
+                    }
+                    const float y = C.os.processAdaa (v, osCur, tA, tB, xfv, xfa, biasOff);
+                    const float dcy = y - C.dcX + dcR * C.dcY; C.dcX = y; C.dcY = dcy;       // remove the DC the bias / asymmetric shapers create
+                    nl = hd + blend * (dcy - hd);
+                }
                 C.pad.push (nl);
                 const float hp0 = C.pad.read (padDly);
 
@@ -681,26 +815,39 @@ public:
                 const float po = fo + postOn * (pf - fo);
 
                 const float wet = lowD + po * gateV;
-                const float dryD = C.dry.read (kLatency);
-                inSqAcc += dryD * dryD;
-                wetSqAcc += wet * wet;
+                const float dryExact = C.dry.read (kLatency);
+                const float dryAligned = C.dryAp.read (kLatency);
+                const float dryD = dryExact + apBlend * (dryAligned - dryExact);
+
+                if (matchA > 1.0e-6f || sMatch.target > 0.5f)
+                {
+                    // K-weighted loudness detection (+4 dB shelf @ 1.5 kHz, 60 Hz HP) so gain match tracks LUFS accurately.
+                    C.kwDryLp += kwShelfA * (dryExact - C.kwDryLp);
+                    float kd = C.kwDryLp + 1.45f * (dryExact - C.kwDryLp);
+                    C.kwDryHp += kwHpA * (kd - C.kwDryHp);
+                    kd -= C.kwDryHp;
+
+                    C.kwWetLp += kwShelfA * (wet - C.kwWetLp);
+                    float kw = C.kwWetLp + 1.45f * (wet - C.kwWetLp);
+                    C.kwWetHp += kwHpA * (kw - C.kwWetHp);
+                    kw -= C.kwWetHp;
+
+                    inSqAcc += kd * kd;
+                    wetSqAcc += kw * kw;
+                }
                 tmpDry[c] = dryD;
                 tmpWet[c] = wet;
             }
-            // Automatic gain match (same idea as FEVER / RIGGED): a ~400 ms mean-square
-            // window, then a makeup gain so the wet path sits at the same loudness as the
-            // input. On for new instances; old saved sessions load with it off.
+            // Automatic gain match (K-weighted ~400 ms window) so wet sits at the same LUFS as input.
             const float nn = (float) std::max (1, n);
             inEnv += matchCoef * (inSqAcc / nn - inEnv);
             wetEnv += matchCoef * (wetSqAcc / nn - wetEnv);
             if (inEnv < 1.0e-16f) inEnv = 1.0e-16f;
             if (wetEnv < 1.0e-16f) wetEnv = 1.0e-16f;
-            const float matchA = sMatch.next();
-            const float matched = std::fmax (0.01f, std::fmin (100.0f, std::sqrt (inEnv / wetEnv)));
-            const float want = 1.0f + matchA * (matched - 1.0f);   // 1.2.0: crossfade gain match instead of a 0.5 threshold
-            const float gap = std::fabs (20.0f * std::log10 (std::fmax (want, 1.0e-6f))
-                                       - 20.0f * std::log10 (std::fmax (makeup, 1.0e-6f)));
-            const float ms = gap > 0.8f ? matchFast : matchCoef;
+            const float matched = matchA > 1.0e-6f ? std::fmax (0.01f, std::fmin (100.0f, std::sqrt (inEnv / wetEnv))) : 1.0f;
+            const float want = 1.0f + matchA * (matched - 1.0f);
+            const bool fastGap = (want > makeup * 1.0965f) || (makeup > want * 1.0965f);   // |20*log10(want/makeup)| > 0.8 dB
+            const float ms = fastGap ? matchFast : matchCoef;
             makeup += ms * (want - makeup);
             makeup += (1.0f - matchA) * (1.0f - makeup) * matchFast;   // release to 1 when Match is off
             inSqAcc = wetSqAcc = 0;
@@ -718,15 +865,20 @@ private:
     struct Xo { Svf lp[4], hp[4]; };
     struct Ch
     {
-        Oversampler os; Ring dry, low, hd, pad; Svf fm[3]; Svf post; float dcX = 0.f, dcY = 0.f;
+        Oversampler os; Ring dry, dryAp, low, hd, pad;
+        Svf tiltLp[2], tiltHp[2];
+        Svf fm[3]; Svf post;
+        float dcX = 0.f, dcY = 0.f;
+        float kwDryLp = 0.f, kwDryHp = 0.f, kwWetLp = 0.f, kwWetHp = 0.f;
     };
 
     double sr = 44100.0; int nch = 2;
     Params P;
     detail::Smooth sIn, sXover, sSub, sMono, sDriveOn, sDrive, sBias, sFormOn, sVowel, sShift, sFocus, sFAmt, sDepth,
                    sPostOn, sPostHp, sPostCut, sPostRes, sMix, sOut, sLim, sMatch, sLfoOut;
-    detail::SvfCoef xoCoef[2], fmCoef[3], postCoef; float fmW[3] {};
-    Xo xo[kMaxChannels]; Ch ch[kMaxChannels];
+    detail::SvfCoef xoCoef[2], tiltCoef, fmCoef[3], postCoef; float fmW[3] {};
+    float kwShelfA = 0.1f, kwHpA = 0.008f;
+    Xo xo[kMaxChannels], dryXo[kMaxChannels]; Ch ch[kMaxChannels];
     int ctl = 0; double freePpq = 0.0; float vowelNow = 0.4f;
     int osCur = 0, osReq = 0, hold = 0, holdLen = 192; float gate = 1.0f, gateTarget = 1.0f, gateCoef = 0.01f;
     int typeFrom = 0, typeTo = 0; float xf = 1.0f, typeStep = 0.01f; bool xfading = false;

@@ -35,13 +35,14 @@ int main (int argc, char** argv)
     }
     std::unique_ptr<juce::AudioProcessorEditor> ed (proc.createEditor());
     auto* e = dynamic_cast<GrowlEditor*> (ed.get());
+    ed->setSize (840, 540);
     if (mode == "banner") { gw::upd::Info i; i.version = "1.1.0"; i.url = "https://cmplxty.music/plugins/growl-saturator/"; i.notes = "New vowel presets, smoother LFO"; e->demoBanner (i); }
     if (mode == "keys") { auto r = e->auditKeyboard(); std::printf ("%s", r.toRawUTF8()); auto m = e->auditMenus(); std::printf ("%s", m.toRawUTF8()); auto pa = pk::test::auditPresets (*e, e->getPresetBar(), e->getPresetMenu(), proc.presets); std::printf ("%s", pa.toRawUTF8()); return (r.contains ("AUDIT OK") && m.contains ("MENU AUDIT OK") && pa.contains ("PRESET AUDIT OK")) ? 0 : 1; }
     if (mode == "menu") e->demoKnobMenu();
     if (mode == "presets") e->getPresetBar().openMenu();
     ed->setVisible (true);
     juce::MessageManager::getInstance()->runDispatchLoopUntil (300);
-    auto img = ed->createComponentSnapshot (ed->getLocalBounds(), true, 1.0f);
+    auto img = ed->createComponentSnapshot (ed->getLocalBounds(), true, 2.0f);
     juce::File f (juce::File::getCurrentWorkingDirectory().getChildFile (out));
     f.deleteFile();
     juce::FileOutputStream os (f);

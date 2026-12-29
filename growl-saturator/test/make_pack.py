@@ -93,6 +93,10 @@ for f, tag in ((5000, "5k"), (7000, "7k")):
                    d=f"B3 {f} Hz, {tn}, drive 80%, oversampling {on}")
     render(f"alias_{tag}_hard_drive100_bias", src, sets={"satType": 3, "drive": 1.0, "bias": 0.5, "formantAmount": 1.0, "focus": 1.0},
            d=f"B3 {f} Hz, hard clip drive 100%, bias, formant full")
+    render(f"alias_{tag}_fold_drive100_bias", src, sets={"satType": 2, "drive": 1.0, "bias": 0.5, "formantOn": 0},
+           d=f"B3 {f} Hz, fold drive 100%, bias 0.5, formant off")
+    render(f"alias_{tag}_diode_drive100_bias", src, sets={"satType": 4, "drive": 1.0, "bias": 0.5, "formantOn": 0},
+           d=f"B3 {f} Hz, diode drive 100%, bias 0.5, formant off")
     for i in (4, 5, 6, 16):
         render(f"alias_{tag}_preset_" + slug(PRESETS[i]), src, preset=i, d=f"B3 {f} Hz, preset '{PRESETS[i]}'")
 

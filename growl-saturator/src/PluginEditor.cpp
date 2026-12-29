@@ -323,15 +323,16 @@ void VowelView::paint (juce::Graphics& g)
     g.setGradientFill (juce::ColourGradient (kPri.withAlpha (0.45f * al), 0, plot.getY(), kPri.withAlpha (0.02f), 0, plot.getBottom(), false)); g.fillPath (fill);
     g.setColour (kPri.withAlpha (0.25f * al)); g.strokePath (line, juce::PathStrokeType (5.0f));
     g.setColour (kPri.withAlpha (al)); g.strokePath (line, juce::PathStrokeType (1.8f));
-    // formant centre markers
+    // formant centre markers (placed below vowel label row so dots never overlap text)
     for (int b = 0; b < 3; ++b)
     {
         const float x = xOf (F[b]);
-        g.setColour (kSec.withAlpha (al)); g.fillEllipse (x - 3.0f, plot.getY() + 14.0f + (float) b * 0, 6.0f, 6.0f);
+        g.setColour (kSec.withAlpha (al)); g.fillEllipse (x - 3.0f, plot.getY() + 28.0f, 6.0f, 6.0f);
     }
     // vowel name
-    g.setFont (uiFont (22.0f, true)); g.setColour (juce::Colours::white.withAlpha (0.9f * al));
-    g.drawText (proc.apvts.getParameter ("vowel")->getText (cached[0], 0), r.getRight() - 96.0f, r.getY() + 8.0f, 88.0f, 26.0f, juce::Justification::centredRight, false);
+    auto vTxt = proc.apvts.getParameter ("vowel")->getText (cached[0], 0).replace (">", " " + juce::String::charToString (0x2192) + " ");
+    g.setFont (uiFont (17.0f, true)); g.setColour (juce::Colours::white.withAlpha (0.9f * al));
+    g.drawText (vTxt, r.getRight() - 124.0f, r.getY() + 5.0f, 116.0f, 22.0f, juce::Justification::centredRight, false);
 }
 } // namespace gwui
 
@@ -736,14 +737,14 @@ void GrowlEditor::resized()
     }
     { // out
         auto r = body (outArea);
-        auto tg = r.removeFromRight (118).reduced (2, 0);
+        auto tg = r.removeFromRight (118).reduced (2, 4);
         const int w = r.getWidth() / 2;
         knobAt (mix, r.removeFromLeft (w)); knobAt (outGain, r);
-        auto tg1 = tg.removeFromLeft (tg.getWidth() / 2);
-        gainMatch.label.setBounds (tg1.getX() - 4, tg1.getCentreY() - 26, tg1.getWidth() + 8, 16); gainMatch.label.setJustificationType (juce::Justification::centred);
-        gainMatch.button.setBounds (tg1.getCentreX() - 21, tg1.getCentreY() - 6, 42, 18);
-        limiter.label.setBounds (tg.getX() - 4, tg.getCentreY() - 26, tg.getWidth() + 8, 16); limiter.label.setJustificationType (juce::Justification::centred);
-        limiter.button.setBounds (tg.getCentreX() - 21, tg.getCentreY() - 6, 42, 18);
+        auto tg1 = tg.removeFromTop (tg.getHeight() / 2);
+        gainMatch.label.setBounds (tg1.getX(), tg1.getY() + 2, tg1.getWidth(), 14); gainMatch.label.setJustificationType (juce::Justification::centred);
+        gainMatch.button.setBounds (tg1.getCentreX() - 21, tg1.getY() + 18, 42, 18);
+        limiter.label.setBounds (tg.getX(), tg.getY() + 2, tg.getWidth(), 14); limiter.label.setJustificationType (juce::Justification::centred);
+        limiter.button.setBounds (tg.getCentreX() - 21, tg.getY() + 18, 42, 18);
     }
     for (auto [sec, a] : { std::pair<Section*, juce::Rectangle<int>> { &driveSec, driveArea }, { &formSec, formArea }, { &postSec, postArea } })
         sec->power.setBounds (a.getRight() - 50, a.getY() + 4, 42, 16);
@@ -755,7 +756,9 @@ void GrowlEditor::resized()
     popup.setBounds (baseBounds());
     // resizable window: lay out in base units, then scale every top-level child by the same factor (fixed aspect ratio)
     const auto t = juce::AffineTransform::scale (uiScale());
-    for (auto* ch : getChildren()) ch->setTransform (t);
+    for (auto* ch : getChildren())
+        if (ch != resizableCorner.get()) ch->setTransform (t);
+    AudioProcessorEditor::resized();
     proc.uiWidth.store (getWidth()); proc.uiHeight.store (getHeight());
 }
 
